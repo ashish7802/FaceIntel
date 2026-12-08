@@ -1,0 +1,6 @@
+{
+  "name": "Vigilance Core",
+  "description": "Consent-based face recognition, authorized gallery matching, and permitted public image discovery intelligence platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
