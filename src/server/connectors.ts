@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { validateImageMagicBytes } from '../lib/biometrics.ts';
 import { sha256Hex, validateSafeExternalUrl } from '../lib/crypto-server.ts';
 import { computeRealImageHashes } from '../lib/image-hash.ts';
 
@@ -13,6 +14,8 @@ export interface DiscoveredRawAsset {
   creator: string;
   license: string;
   checksum: string;
+  checksumStatus: 'verified_bytes' | 'unavailable';
+  checksumFailureReason: string | null;
   dhash: string;
   mimeType: string;
   width: number | null;
@@ -144,47 +147,95 @@ export function parseHonestDateTime(raw: string | undefined): { iso: string | nu
 }
 
 /**
- * Downloads up to 4 MB of an image from an allowlisted CDN host and computes real
- * SHA-256 byte checksum and real 64-bit pixel dHash.
+ * Downloads up to 4 MB of an image from an allowlisted CDN host, validates magic bytes,
+ * and computes real SHA-256 byte checksum and real 64-bit pixel dHash.
+ * Never fabricates a checksum when image bytes cannot be retrieved.
  */
 async function downloadAndHashImage(
-  imageUrl: string,
-  fallbackIdSeed: string
+  imageUrl: string
 ): Promise<{
   checksum: string;
+  checksumStatus: 'verified_bytes' | 'unavailable';
+  checksumFailureReason: string | null;
   dhash: string;
   width: number | null;
   height: number | null;
 }> {
   try {
     const parsed = new URL(imageUrl);
-    if (parsed.protocol === 'https:' && PERMITTED_IMAGE_CDN_HOSTS.some((h) => parsed.hostname === h || parsed.hostname.endsWith(`.${h}`))) {
-      const res = await fetch(parsed.toString(), {
-        headers: { 'User-Agent': 'VigilanceCore-ImageIntelligence/1.1' },
-        signal: AbortSignal.timeout(5000),
-      });
-      if (res.ok) {
-        const buf = Buffer.from(await res.arrayBuffer());
-        if (buf.length > 0 && buf.length <= 4 * 1024 * 1024) {
-          const hashes = computeRealImageHashes(buf);
-          return {
-            checksum: hashes.checksum,
-            dhash: hashes.dhash,
-            width: hashes.width,
-            height: hashes.height,
-          };
-        }
-      }
+    const hostAllowed =
+      parsed.protocol === 'https:' &&
+      PERMITTED_IMAGE_CDN_HOSTS.some((h) => parsed.hostname === h || parsed.hostname.endsWith(`.${h}`));
+    if (!hostAllowed) {
+      return {
+        checksum: '',
+        checksumStatus: 'unavailable',
+        checksumFailureReason: `Image host '${parsed.hostname}' is not in permitted CDN allowlist.`,
+        dhash: '',
+        width: null,
+        height: null,
+      };
     }
-  } catch {
-    // Fall back to byte-unavailable checksum below without fabricating a fake dHash
+
+    const res = await fetch(parsed.toString(), {
+      headers: { 'User-Agent': 'VigilanceCore-ImageIntelligence/1.1' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      return {
+        checksum: '',
+        checksumStatus: 'unavailable',
+        checksumFailureReason: `HTTP ${res.status} when downloading image bytes.`,
+        dhash: '',
+        width: null,
+        height: null,
+      };
+    }
+
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length === 0 || buf.length > 4 * 1024 * 1024) {
+      return {
+        checksum: '',
+        checksumStatus: 'unavailable',
+        checksumFailureReason: `Image byte size (${buf.length}) is empty or exceeds 4 MB limit.`,
+        dhash: '',
+        width: null,
+        height: null,
+      };
+    }
+
+    const magicCheck = validateImageMagicBytes(new Uint8Array(buf), undefined, 4 * 1024 * 1024);
+    if (!magicCheck.valid) {
+      return {
+        checksum: '',
+        checksumStatus: 'unavailable',
+        checksumFailureReason: magicCheck.reason || 'Downloaded payload failed magic-byte image validation.',
+        dhash: '',
+        width: null,
+        height: null,
+      };
+    }
+
+    const hashes = computeRealImageHashes(buf);
+    return {
+      checksum: hashes.checksum,
+      checksumStatus: 'verified_bytes',
+      checksumFailureReason: null,
+      dhash: hashes.dhash,
+      width: hashes.width,
+      height: hashes.height,
+    };
+  } catch (err) {
+    return {
+      checksum: '',
+      checksumStatus: 'unavailable',
+      checksumFailureReason: err instanceof Error ? err.message : 'Image download failed or timed out.',
+      dhash: '',
+      width: null,
+      height: null,
+    };
   }
-  return {
-    checksum: sha256Hex(`url-ref:${fallbackIdSeed}`),
-    dhash: '',
-    width: null,
-    height: null,
-  };
 }
 
 function parseCursorNumber(cursor: string | undefined, prefix: string, defaultVal: number): number {
@@ -245,7 +296,7 @@ async function fetchWikimediaCommons(
     const sourceUrl = String(info.descriptionurl || info.url || '');
     if (!imageUrl || !sourceUrl) continue;
 
-    const hashed = await downloadAndHashImage(imageUrl, String(info.sha1 || imageUrl));
+    const hashed = await downloadAndHashImage(imageUrl);
     assets.push({
       sourceKey: 'wikimedia_commons',
       sourceName: 'Wikimedia Commons Official API',
@@ -256,6 +307,8 @@ async function fetchWikimediaCommons(
       creator: stripHtml(ext.Artist?.value) || 'Wikimedia Contributor',
       license: stripHtml(ext.LicenseShortName?.value) || 'Creative Commons / Public Domain',
       checksum: hashed.checksum,
+      checksumStatus: hashed.checksumStatus,
+      checksumFailureReason: hashed.checksumFailureReason,
       dhash: hashed.dhash,
       mimeType: mime,
       width: Number(info.width) || hashed.width,
@@ -332,7 +385,7 @@ async function fetchNasaLibrary(
     const nasaId = String(meta.nasa_id || '');
     const sourceUrl = nasaId ? `https://images.nasa.gov/details/${encodeURIComponent(nasaId)}` : preview;
     const created = parseHonestDateTime(String(meta.date_created || ''));
-    const hashed = await downloadAndHashImage(preview, `nasa:${nasaId || preview}`);
+    const hashed = await downloadAndHashImage(preview);
 
     assets.push({
       sourceKey: 'nasa_library',
@@ -344,6 +397,8 @@ async function fetchNasaLibrary(
       creator: String(meta.photographer || meta.center || 'NASA'),
       license: 'Public Domain (NASA Media Usage Guidelines)',
       checksum: hashed.checksum,
+      checksumStatus: hashed.checksumStatus,
+      checksumFailureReason: hashed.checksumFailureReason,
       dhash: hashed.dhash,
       mimeType: 'image/jpeg',
       width: hashed.width,
@@ -448,8 +503,7 @@ async function fetchOpenverse(
     const imgUrl = String(r.thumbnail || r.url || '');
     const srcUrl = String(r.foreign_landing_url || r.url || '');
     if (!imgUrl || !srcUrl) continue;
-    const idSeed = String(r.id || imgUrl);
-    const hashed = await downloadAndHashImage(imgUrl, `ov:${idSeed}`);
+    const hashed = await downloadAndHashImage(imgUrl);
 
     assets.push({
       sourceKey: 'openverse_api',
@@ -461,6 +515,8 @@ async function fetchOpenverse(
       creator: String(r.creator || 'Attributed Creator'),
       license: `${String(r.license || 'CC').toUpperCase()} ${String(r.license_version || '')}`.trim(),
       checksum: hashed.checksum,
+      checksumStatus: hashed.checksumStatus,
+      checksumFailureReason: hashed.checksumFailureReason,
       dhash: hashed.dhash,
       mimeType: 'image/jpeg',
       width: Number(r.width) || hashed.width,
@@ -537,9 +593,8 @@ async function fetchUnsplash(
     const user = (item.user || {}) as Record<string, string>;
     const published = parseHonestDateTime(String(item.created_at || ''));
     const modified = parseHonestDateTime(String(item.updated_at || ''));
-    const seed = String(item.id || urls.small);
     const imgUrl = urls.small || urls.regular || '';
-    const hashed = await downloadAndHashImage(imgUrl, `unsplash:${seed}`);
+    const hashed = await downloadAndHashImage(imgUrl);
 
     assets.push({
       sourceKey: 'unsplash_api',
@@ -551,6 +606,8 @@ async function fetchUnsplash(
       creator: user.name || 'Unsplash Photographer',
       license: 'Unsplash License (Permitted API)',
       checksum: hashed.checksum,
+      checksumStatus: hashed.checksumStatus,
+      checksumFailureReason: hashed.checksumFailureReason,
       dhash: hashed.dhash,
       mimeType: 'image/jpeg',
       width: Number(item.width) || hashed.width,
@@ -622,9 +679,8 @@ async function fetchPexels(
 
   for (const p of photos) {
     const src = (p.src || {}) as Record<string, string>;
-    const seed = String(p.id || p.url);
     const imgUrl = src.medium || src.large || '';
-    const hashed = await downloadAndHashImage(imgUrl, `pexels:${seed}`);
+    const hashed = await downloadAndHashImage(imgUrl);
 
     assets.push({
       sourceKey: 'pexels_api',
@@ -636,6 +692,8 @@ async function fetchPexels(
       creator: String(p.photographer || 'Pexels Photographer'),
       license: 'Pexels License (Permitted API)',
       checksum: hashed.checksum,
+      checksumStatus: hashed.checksumStatus,
+      checksumFailureReason: hashed.checksumFailureReason,
       dhash: hashed.dhash,
       mimeType: 'image/jpeg',
       width: Number(p.width) || hashed.width,
@@ -663,8 +721,10 @@ async function fetchPexels(
   };
 }
 
-function hashLocalArchiveImage(relPath: string, fallbackSeed: string): {
+function hashLocalArchiveImage(relPath: string): {
   checksum: string;
+  checksumStatus: 'verified_bytes' | 'unavailable';
+  checksumFailureReason: string | null;
   dhash: string;
   width: number | null;
   height: number | null;
@@ -676,15 +736,31 @@ function hashLocalArchiveImage(relPath: string, fallbackSeed: string): {
       const hashes = computeRealImageHashes(bytes);
       return {
         checksum: hashes.checksum,
+        checksumStatus: 'verified_bytes',
+        checksumFailureReason: null,
         dhash: hashes.dhash,
         width: hashes.width,
         height: hashes.height,
       };
     }
-  } catch {
-    // Fallback if asset file missing
+  } catch (err) {
+    return {
+      checksum: '',
+      checksumStatus: 'unavailable',
+      checksumFailureReason: err instanceof Error ? err.message : 'Local archive file read error.',
+      dhash: '',
+      width: null,
+      height: null,
+    };
   }
-  return { checksum: sha256Hex(fallbackSeed), dhash: '', width: null, height: null };
+  return {
+    checksum: '',
+    checksumStatus: 'unavailable',
+    checksumFailureReason: 'Local archive file not found on disk.',
+    dhash: '',
+    width: null,
+    height: null,
+  };
 }
 
 function fetchOrgArchive(): ConnectorSyncOutput {
@@ -740,7 +816,7 @@ function fetchOrgArchive(): ConnectorSyncOutput {
   ];
 
   const assets: DiscoveredRawAsset[] = specs.map((spec) => {
-    const hashed = hashLocalArchiveImage(spec.imageUrl, spec.sourceUrl);
+    const hashed = hashLocalArchiveImage(spec.imageUrl);
     return {
       sourceKey: 'org_archive',
       sourceName: 'Organization Permitted Archive',
@@ -751,6 +827,8 @@ function fetchOrgArchive(): ConnectorSyncOutput {
       creator: spec.creator,
       license: spec.license,
       checksum: hashed.checksum,
+      checksumStatus: hashed.checksumStatus,
+      checksumFailureReason: hashed.checksumFailureReason,
       dhash: hashed.dhash,
       mimeType: 'image/jpeg',
       width: hashed.width,

@@ -290,6 +290,8 @@ export const imageAssets = pgTable(
     mimeType: text('mime_type').notNull().default('image/jpeg'),
     width: integer('width'),
     height: integer('height'),
+    checksumStatus: text('checksum_status').notNull().default('verified_bytes'), // verified_bytes | unavailable
+    checksumFailureReason: text('checksum_failure_reason'),
     language: text('language').notNull().default('und'),
     country: text('country'),
     contentType: text('content_type').notNull().default('image'),
@@ -489,4 +491,40 @@ export const investigationAlerts = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [index('investigation_alerts_tenant_idx').on(table.tenantId, table.isResolved)]
+);
+
+export const tenantMemberships = pgTable(
+  'tenant_memberships',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .references(() => tenants.id)
+      .notNull(),
+    userId: integer('user_id')
+      .references(() => users.id)
+      .notNull(),
+    role: text('role').notNull().default('operator'),
+    status: text('status').notNull().default('active'), // active | suspended
+    invitedBy: integer('invited_by').references(() => users.id),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('tenant_memberships_user_idx').on(table.userId, table.tenantId)]
+);
+
+export const tenantInvitations = pgTable(
+  'tenant_invitations',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .references(() => tenants.id)
+      .notNull(),
+    email: text('email').notNull(),
+    role: text('role').notNull().default('operator'),
+    inviteCodeHash: text('invite_code_hash').notNull(),
+    invitedBy: integer('invited_by').references(() => users.id),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    acceptedAt: timestamp('accepted_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('tenant_invitations_email_idx').on(table.email, table.tenantId)]
 );

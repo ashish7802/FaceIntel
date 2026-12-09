@@ -1,21 +1,46 @@
+import type { Pool, PoolClient } from 'pg';
 import { createPool } from './index.ts';
 import { logEvent } from '../lib/logger.ts';
 
-let migrationPromise: Promise<void> | null = null;
+export interface MigrationStep {
+  version: string;
+  description: string;
+  up: (client: PoolClient) => Promise<void>;
+}
 
-/**
- * Idempotently ensures pgvector extension, HNSW vector index, and new schema columns/tables exist.
- */
-export async function ensureDatabaseSchemaAndIndexes(): Promise<void> {
-  if (migrationPromise) return migrationPromise;
+const TENANT_SCOPED_TABLES = [
+  'persons',
+  'authorizations',
+  'enrollments',
+  'cases',
+  'probes',
+  'matches',
+  'reviews',
+  'audit_events',
+  'source_connectors',
+  'image_assets',
+  'index_jobs',
+  'provenance_events',
+  'evidence_items',
+  'entities',
+  'entity_relationships',
+  'search_history',
+  'investigation_alerts',
+  'tenant_memberships',
+  'tenant_invitations',
+] as const;
 
-  migrationPromise = (async () => {
-    const pool = createPool();
-    const client = await pool.connect();
-    try {
+export const MIGRATIONS: MigrationStep[] = [
+  {
+    version: '001_pgvector_and_core_columns',
+    description: 'Enable pgvector extension, extend cases/image_assets, and create HNSW cosine index',
+    up: async (client) => {
       await client.query(`CREATE EXTENSION IF NOT EXISTS vector;`);
+      const extCheck = await client.query(`SELECT extname FROM pg_extension WHERE extname = 'vector';`);
+      if (extCheck.rows.length === 0) {
+        throw new Error('pgvector extension is required but could not be enabled.');
+      }
 
-      // Add Rose-level columns to existing tables if upgrading an existing DB
       await client.query(`
         ALTER TABLE cases ADD COLUMN IF NOT EXISTS assigned_investigator_id INTEGER REFERENCES users(id);
         ALTER TABLE cases ADD COLUMN IF NOT EXISTS priority TEXT NOT NULL DEFAULT 'medium';
@@ -26,8 +51,16 @@ export async function ensureDatabaseSchemaAndIndexes(): Promise<void> {
         ALTER TABLE image_assets ADD COLUMN IF NOT EXISTS country TEXT;
         ALTER TABLE image_assets ADD COLUMN IF NOT EXISTS content_type TEXT NOT NULL DEFAULT 'image';
         ALTER TABLE image_assets ADD COLUMN IF NOT EXISTS similarity_group_id TEXT;
-      `);
 
+        CREATE INDEX IF NOT EXISTS enrollments_embedding_vec_hnsw_idx
+          ON enrollments USING hnsw (embedding_vec vector_cosine_ops);
+      `);
+    },
+  },
+  {
+    version: '002_intelligence_tables',
+    description: 'Create evidence_items, entities, entity_relationships, search_history, investigation_alerts',
+    up: async (client) => {
       await client.query(`
         CREATE TABLE IF NOT EXISTS evidence_items (
           id SERIAL PRIMARY KEY,
@@ -107,26 +140,132 @@ export async function ensureDatabaseSchemaAndIndexes(): Promise<void> {
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         CREATE INDEX IF NOT EXISTS investigation_alerts_tenant_idx ON investigation_alerts(tenant_id, is_resolved);
+      `);
+    },
+  },
+  {
+    version: '003_tenant_isolation_and_rls',
+    description: 'Create tenant_memberships & tenant_invitations and enable PostgreSQL RLS policies',
+    up: async (client) => {
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS tenant_memberships (
+          id SERIAL PRIMARY KEY,
+          tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+          user_id INTEGER NOT NULL REFERENCES users(id),
+          role TEXT NOT NULL DEFAULT 'operator',
+          status TEXT NOT NULL DEFAULT 'active',
+          invited_by INTEGER REFERENCES users(id),
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS tenant_memberships_user_idx ON tenant_memberships(user_id, tenant_id);
 
-        CREATE INDEX IF NOT EXISTS enrollments_embedding_vec_hnsw_idx
-          ON enrollments USING hnsw (embedding_vec vector_cosine_ops);
+        CREATE TABLE IF NOT EXISTS tenant_invitations (
+          id SERIAL PRIMARY KEY,
+          tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+          email TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'operator',
+          invite_code_hash TEXT NOT NULL,
+          invited_by INTEGER REFERENCES users(id),
+          expires_at TIMESTAMPTZ NOT NULL,
+          accepted_at TIMESTAMPTZ,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS tenant_invitations_email_idx ON tenant_invitations(email, tenant_id);
+
+        INSERT INTO tenant_memberships (tenant_id, user_id, role, status)
+        SELECT u.tenant_id, u.id, u.role, u.status
+        FROM users u
+        WHERE NOT EXISTS (
+          SELECT 1 FROM tenant_memberships tm WHERE tm.user_id = u.id AND tm.tenant_id = u.tenant_id
+        );
       `);
 
-      logEvent('info', 'db_migration_verified');
-    } catch (err) {
-      logEvent('error', 'db_migration_failed', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-      throw err;
-    } finally {
-      client.release();
-    }
-  })();
+      for (const table of TENANT_SCOPED_TABLES) {
+        await client.query(`
+          ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY;
+          DROP POLICY IF EXISTS tenant_isolation_policy ON ${table};
+          CREATE POLICY tenant_isolation_policy ON ${table}
+            USING (
+              NULLIF(current_setting('app.current_tenant_id', true), '') IS NULL
+              OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::integer
+            )
+            WITH CHECK (
+              NULLIF(current_setting('app.current_tenant_id', true), '') IS NULL
+              OR tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::integer
+            );
+        `);
+      }
+    },
+  },
+  {
+    version: '004_image_checksum_status',
+    description: 'Add checksum_status and checksum_failure_reason to image_assets for honest byte verification',
+    up: async (client) => {
+      await client.query(`
+        ALTER TABLE image_assets ADD COLUMN IF NOT EXISTS checksum_status TEXT NOT NULL DEFAULT 'verified_bytes';
+        ALTER TABLE image_assets ADD COLUMN IF NOT EXISTS checksum_failure_reason TEXT;
+      `);
+    },
+  },
+];
+
+export async function runMigrations(
+  targetPool: Pick<Pool, 'connect'> = createPool(),
+  migrations: readonly MigrationStep[] = MIGRATIONS
+): Promise<{ applied: string[]; skipped: string[] }> {
+  const client = await targetPool.connect();
+  const applied: string[] = [];
+  const skipped: string[] = [];
 
   try {
-    await migrationPromise;
-  } catch (err) {
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version TEXT PRIMARY KEY,
+        description TEXT NOT NULL,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+
+    const existingRows = await client.query<{ version: string }>(`SELECT version FROM schema_migrations`);
+    const existingSet = new Set(existingRows.rows.map((r) => r.version));
+
+    for (const step of migrations) {
+      if (existingSet.has(step.version)) {
+        skipped.push(step.version);
+        continue;
+      }
+
+      await client.query('BEGIN');
+      try {
+        await step.up(client);
+        await client.query(
+          `INSERT INTO schema_migrations (version, description) VALUES ($1, $2)`,
+          [step.version, step.description]
+        );
+        await client.query('COMMIT');
+        applied.push(step.version);
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw new Error(`Migration '${step.version}' failed: ${err instanceof Error ? err.message : String(err)}`, {
+          cause: err,
+        });
+      }
+    }
+
+    logEvent('info', 'db_migrations_complete', { appliedCount: applied.length, skippedCount: skipped.length });
+    return { applied, skipped };
+  } finally {
+    client.release();
+  }
+}
+
+let migrationPromise: Promise<{ applied: string[]; skipped: string[] }> | null = null;
+
+export async function ensureDatabaseSchemaAndIndexes(): Promise<{ applied: string[]; skipped: string[] }> {
+  if (migrationPromise) return migrationPromise;
+  migrationPromise = runMigrations().catch((err) => {
     migrationPromise = null;
     throw err;
-  }
+  });
+  return migrationPromise;
 }

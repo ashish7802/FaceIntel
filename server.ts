@@ -40,8 +40,9 @@ import {
   validateProbePayload,
 } from './src/lib/validation.ts';
 import { ensureDatabaseSchemaAndIndexes } from './src/db/migrate.ts';
-import { createPool } from './src/db/index.ts';
-import { rotateTenantEncryptionKeys } from './src/db/repository.ts';
+import { createPool, db } from './src/db/index.ts';
+import { tenantInvitations } from './src/db/schema.ts';
+import { deletePersonAndBiometrics, rotateTenantEncryptionKeys } from './src/db/repository.ts';
 import {
   createEntityRelationship,
   createEvidenceItem,
@@ -75,17 +76,52 @@ function isPublicRateLimited(ip: string, maxPerMin = 20): boolean {
 
 async function startServer() {
   assertEncryptionConfigValid();
+  const isProd = process.env.NODE_ENV === 'production';
+
   if (process.env.SQL_HOST && process.env.SQL_DB_NAME) {
     try {
       await ensureDatabaseSchemaAndIndexes();
     } catch (err) {
-      logEvent('warn', 'startup_db_migration_skipped', {
+      logEvent('error', 'startup_db_migration_failed', {
         reason: err instanceof Error ? err.message : String(err),
       });
+      if (isProd) {
+        throw new Error('FATAL: Database migrations failed in production.', { cause: err });
+      }
     }
+  } else if (isProd) {
+    throw new Error('FATAL: SQL_HOST and SQL_DB_NAME must be configured in production.');
   }
 
   const app = express();
+
+  const allowedOrigins = new Set(
+    [
+      process.env.APP_URL,
+      ...(process.env.CORS_ORIGINS || '').split(','),
+    ]
+      .map((s) => (s || '').trim().replace(/\/$/, ''))
+      .filter((s) => s && s !== 'MY_APP_URL')
+  );
+
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      const normalized = origin.replace(/\/$/, '');
+      const hostOrigin = req.headers.host ? `${req.protocol}://${req.headers.host}` : '';
+      if (normalized !== hostOrigin && !allowedOrigins.has(normalized)) {
+        return res.status(403).json({ error: 'Forbidden: CORS origin not permitted.' });
+      }
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization,Content-Type');
+      if (req.method === 'OPTIONS') {
+        return res.status(204).end();
+      }
+    }
+    return next();
+  });
 
   app.use(
     helmet({
@@ -113,7 +149,7 @@ async function startServer() {
 
   // Health probe (checks PostgreSQL connectivity without exposing sensitive details)
   app.get('/api/health', async (_req, res) => {
-    let dbStatus = 'unconfigured';
+    let dbStatus: 'connected' | 'disconnected' | 'unconfigured' = 'unconfigured';
     if (process.env.SQL_HOST && process.env.SQL_DB_NAME) {
       try {
         await createPool().query('SELECT 1');
@@ -122,8 +158,9 @@ async function startServer() {
         dbStatus = 'disconnected';
       }
     }
-    res.json({
-      status: dbStatus === 'disconnected' ? 'degraded' : 'ok',
+    const unhealthy = dbStatus === 'disconnected' || (process.env.NODE_ENV === 'production' && dbStatus !== 'connected');
+    return res.status(unhealthy ? 503 : 200).json({
+      status: unhealthy ? 'degraded' : 'ok',
       service: 'vigilance-core-api',
       database: dbStatus,
       modelsAvailable: fs.existsSync(localModelsDir),
@@ -582,6 +619,62 @@ async function startServer() {
         return res.json(updated);
       } catch (error) {
         return res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to update user.' });
+      }
+    }
+  );
+
+  v1.delete(
+    '/persons/:id/biometrics',
+    requireRoles(['platform_owner', 'org_admin']),
+    async (req: AuthRequest, res) => {
+      try {
+        const personId = Number(req.params.id);
+        if (!Number.isInteger(personId)) return res.status(400).json({ error: 'Invalid person ID.' });
+        const deleted = await deletePersonAndBiometrics(req.dbUser!, personId);
+        if (!deleted) return res.status(404).json({ error: 'Person record not found.' });
+        return res.json({ deleted: true, personId });
+      } catch {
+        return res.status(500).json({ error: 'Biometric deletion failed.' });
+      }
+    }
+  );
+
+  v1.post(
+    '/admin/invitations',
+    requireRoles(['platform_owner', 'org_admin']),
+    async (req: AuthRequest, res) => {
+      try {
+        const email = String(req.body?.email || '').trim().toLowerCase();
+        const role = String(req.body?.role || 'operator').trim();
+        if (!email || !email.includes('@')) {
+          return res.status(400).json({ error: 'Valid invitee email is required.' });
+        }
+        if (!['org_admin', 'operator', 'reviewer', 'auditor'].includes(role)) {
+          return res.status(400).json({ error: 'Invalid invitation role.' });
+        }
+        const rawCode = sha256Hex(`${req.dbUser!.tenantId}:${email}:${Date.now()}:${Math.random()}`);
+        const inviteCodeHash = sha256Hex(rawCode);
+        const expiresAt = new Date(Date.now() + 7 * 86400_000);
+        const [inv] = await db
+          .insert(tenantInvitations)
+          .values({
+            tenantId: req.dbUser!.tenantId,
+            email,
+            role,
+            inviteCodeHash,
+            invitedBy: req.dbUser!.id,
+            expiresAt,
+          })
+          .returning();
+        return res.status(201).json({
+          id: inv.id,
+          tenantId: inv.tenantId,
+          email: inv.email,
+          role: inv.role,
+          expiresAt: inv.expiresAt,
+        });
+      } catch {
+        return res.status(500).json({ error: 'Failed to create organization invitation.' });
       }
     }
   );

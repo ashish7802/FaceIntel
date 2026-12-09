@@ -1,9 +1,10 @@
 import { Request, Response, NextFunction } from 'express';
 import { DecodedIdToken } from 'firebase-admin/auth';
-import { eq } from 'drizzle-orm';
+import { and, desc, eq, gt, isNull } from 'drizzle-orm';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import { db } from '../db/index.ts';
-import { tenants, users } from '../db/schema.ts';
+import { tenantInvitations, tenantMemberships, tenants, users } from '../db/schema.ts';
+import firebaseConfig from '../../firebase-applet-config.json';
 
 export type UserRole = 'platform_owner' | 'org_admin' | 'operator' | 'reviewer' | 'auditor';
 
@@ -70,76 +71,157 @@ export function extractMfaState(decoded: DecodedIdToken): {
   return { hasMfa: false, mfaState: 'sso_no_mfa' };
 }
 
+/**
+ * Validates Firebase OIDC issuer and audience claims against the configured projectId.
+ */
+export function validateTokenClaims(decoded: DecodedIdToken, expectedProjectId: string = firebaseConfig.projectId): void {
+  const expectedIss = `https://securetoken.google.com/${expectedProjectId}`;
+  if (decoded.aud && decoded.aud !== expectedProjectId) {
+    throw new Error('Token audience mismatch.');
+  }
+  if (decoded.iss && decoded.iss !== expectedIss) {
+    throw new Error('Token issuer mismatch.');
+  }
+}
+
 async function getOrCreateTenantAndUser(decoded: DecodedIdToken): Promise<DbUserContext> {
   try {
     const { mfaState } = extractMfaState(decoded);
-    const email = decoded.email || `${decoded.uid}@workspace.local`;
+    const email = (decoded.email || `${decoded.uid}@workspace.local`).trim().toLowerCase();
     const displayName = decoded.name || email.split('@')[0];
 
     const existing = await db.select().from(users).where(eq(users.uid, decoded.uid)).limit(1);
     if (existing.length > 0) {
       const current = existing[0];
+      // Verify active tenant membership exists
+      const [membership] = await db
+        .select()
+        .from(tenantMemberships)
+        .where(
+          and(
+            eq(tenantMemberships.userId, current.id),
+            eq(tenantMemberships.tenantId, current.tenantId)
+          )
+        )
+        .limit(1);
+
+      if (membership && membership.status !== 'active') {
+        throw new Error('Tenant membership suspended.');
+      }
+
       if (current.email !== email || current.displayName !== displayName || current.mfaState !== mfaState) {
         const [updated] = await db
           .update(users)
           .set({ email, displayName, mfaState })
           .where(eq(users.id, current.id))
           .returning();
-        return updated as DbUserContext;
+        return {
+          ...(updated as DbUserContext),
+          role: (membership?.role as UserRole) || (updated.role as UserRole),
+        };
       }
-      return current as DbUserContext;
+      return {
+        ...(current as DbUserContext),
+        role: (membership?.role as UserRole) || (current.role as UserRole),
+      };
     }
 
-    // Ensure default tenant exists
-    let tenantRows = await db.select().from(tenants).where(eq(tenants.slug, 'primary-ops-tenant')).limit(1);
-    let tenantId: number;
-    if (tenantRows.length === 0) {
-      const inserted = await db
-        .insert(tenants)
+    // Provision inside a transaction so user + isolated tenant + membership are atomic
+    return await db.transaction(async (tx) => {
+      const initialRole = resolveInitialRoleForUser(decoded);
+      let tenantId: number | null = null;
+      let assignedRole: UserRole = initialRole;
+
+      // 1. Check for a pending verified-email invitation to an existing organization
+      if (decoded.email_verified === true) {
+        const [invite] = await tx
+          .select()
+          .from(tenantInvitations)
+          .where(
+            and(
+              eq(tenantInvitations.email, email),
+              isNull(tenantInvitations.acceptedAt),
+              gt(tenantInvitations.expiresAt, new Date())
+            )
+          )
+          .orderBy(desc(tenantInvitations.createdAt))
+          .limit(1);
+
+        if (invite) {
+          tenantId = invite.tenantId;
+          assignedRole = (invite.role as UserRole) || 'operator';
+          await tx
+            .update(tenantInvitations)
+            .set({ acceptedAt: new Date() })
+            .where(eq(tenantInvitations.id, invite.id));
+        }
+      }
+
+      // 2. Otherwise create a dedicated, isolated organization tenant (never join a shared tenant)
+      if (tenantId === null) {
+        const isRootOwner = initialRole === 'platform_owner';
+        const slug = isRootOwner
+          ? 'platform-root-tenant'
+          : `org-${decoded.uid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 18).toLowerCase()}`;
+        const orgName = isRootOwner
+          ? 'Platform Governance Root'
+          : `${displayName} Organization`;
+
+        let tenantRows = await tx.select().from(tenants).where(eq(tenants.slug, slug)).limit(1);
+        if (tenantRows.length === 0) {
+          const inserted = await tx
+            .insert(tenants)
+            .values({
+              name: orgName,
+              slug,
+              status: 'active',
+              policyId: 'tenant-policy-v1.1',
+              retentionDays: 90,
+              probeRetentionHours: 24,
+              reviewThreshold: 0.58,
+              highConfidenceThreshold: 0.74,
+              thresholdVersion: 'tv-2026.1',
+            })
+            .onConflictDoNothing({ target: tenants.slug })
+            .returning();
+
+          if (inserted.length > 0) {
+            tenantId = inserted[0].id;
+          } else {
+            tenantRows = await tx.select().from(tenants).where(eq(tenants.slug, slug)).limit(1);
+            tenantId = tenantRows[0].id;
+          }
+        } else {
+          tenantId = tenantRows[0].id;
+        }
+      }
+
+      const [upserted] = await tx
+        .insert(users)
         .values({
-          name: 'Primary Operations Division',
-          slug: 'primary-ops-tenant',
+          uid: decoded.uid,
+          tenantId,
+          email,
+          displayName,
+          role: assignedRole,
+          mfaState,
           status: 'active',
-          policyId: 'tenant-policy-v1.1',
-          retentionDays: 90,
-          probeRetentionHours: 24,
-          reviewThreshold: 0.58,
-          highConfidenceThreshold: 0.74,
-          thresholdVersion: 'tv-2026.1',
         })
-        .onConflictDoNothing({ target: tenants.slug })
+        .onConflictDoUpdate({
+          target: users.uid,
+          set: { email, displayName, mfaState },
+        })
         .returning();
 
-      if (inserted.length > 0) {
-        tenantId = inserted[0].id;
-      } else {
-        tenantRows = await db.select().from(tenants).where(eq(tenants.slug, 'primary-ops-tenant')).limit(1);
-        tenantId = tenantRows[0].id;
-      }
-    } else {
-      tenantId = tenantRows[0].id;
-    }
-
-    const initialRole = resolveInitialRoleForUser(decoded);
-
-    const upserted = await db
-      .insert(users)
-      .values({
-        uid: decoded.uid,
+      await tx.insert(tenantMemberships).values({
         tenantId,
-        email,
-        displayName,
-        role: initialRole,
-        mfaState,
+        userId: upserted.id,
+        role: assignedRole,
         status: 'active',
-      })
-      .onConflictDoUpdate({
-        target: users.uid,
-        set: { email, displayName, mfaState },
-      })
-      .returning();
+      });
 
-    return upserted[0] as DbUserContext;
+      return upserted as DbUserContext;
+    });
   } catch (error) {
     console.error('Database user synchronization failed:', error);
     throw new Error('Authentication profile sync failed.', { cause: error });
@@ -150,6 +232,7 @@ export interface AuthMiddlewareDeps {
   verifyIdToken: (token: string) => Promise<DecodedIdToken>;
   syncUser: (decoded: DecodedIdToken) => Promise<DbUserContext>;
   requireMfa?: () => boolean;
+  expectedProjectId?: string;
 }
 
 export function createAuthMiddleware(deps: AuthMiddlewareDeps) {
@@ -164,16 +247,24 @@ export function createAuthMiddleware(deps: AuthMiddlewareDeps) {
       return res.status(401).json({ error: 'Unauthorized: Empty bearer token' });
     }
 
+    let decodedToken: DecodedIdToken;
     try {
-      const decodedToken = await deps.verifyIdToken(token);
-      const mfaRequired = deps.requireMfa ? deps.requireMfa() : process.env.REQUIRE_MFA === 'true';
-      const { hasMfa } = extractMfaState(decodedToken);
-      if (mfaRequired && !hasMfa) {
-        return res.status(403).json({
-          error: 'Forbidden: Multi-factor authentication (MFA) verification is required.',
-        });
-      }
+      decodedToken = await deps.verifyIdToken(token);
+      validateTokenClaims(decodedToken, deps.expectedProjectId);
+    } catch (error) {
+      console.error('Token verification error:', error);
+      return res.status(401).json({ error: 'Unauthorized: Invalid or expired session token' });
+    }
 
+    const mfaRequired = deps.requireMfa ? deps.requireMfa() : process.env.REQUIRE_MFA === 'true';
+    const { hasMfa } = extractMfaState(decodedToken);
+    if (mfaRequired && !hasMfa) {
+      return res.status(403).json({
+        error: 'Forbidden: Multi-factor authentication (MFA) verification is required.',
+      });
+    }
+
+    try {
       req.user = decodedToken;
       req.dbUser = await deps.syncUser(decodedToken);
       if (req.dbUser.status !== 'active') {
@@ -181,8 +272,8 @@ export function createAuthMiddleware(deps: AuthMiddlewareDeps) {
       }
       return next();
     } catch (error) {
-      console.error('Token verification error:', error);
-      return res.status(401).json({ error: 'Unauthorized: Invalid or expired session token' });
+      console.error('User membership sync error:', error);
+      return res.status(403).json({ error: 'Forbidden: Tenant membership verification failed' });
     }
   };
 }

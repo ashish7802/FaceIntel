@@ -1,5 +1,5 @@
 import { and, desc, eq, gt, isNull, lte, sql } from 'drizzle-orm';
-import { db } from './index.ts';
+import { db, withTenantTransaction } from './index.ts';
 import {
   auditEvents,
   authorizations,
@@ -542,77 +542,92 @@ export async function enrollPersonFace(
   }
 ) {
   try {
-    const [person] = await db
-      .select()
-      .from(persons)
-      .where(and(eq(persons.id, personId), eq(persons.tenantId, user.tenantId)))
-      .limit(1);
+    return await withTenantTransaction(user.tenantId, async (tx) => {
+      const [person] = await tx
+        .select()
+        .from(persons)
+        .where(and(eq(persons.id, personId), eq(persons.tenantId, user.tenantId)))
+        .limit(1);
 
-    if (!person || person.status !== 'active') {
-      throw new Error('Person record not found or not active in tenant scope.');
-    }
+      if (!person || person.status !== 'active') {
+        throw new Error('Person record not found or not active in tenant scope.');
+      }
 
-    const [auth] = await db
-      .select()
-      .from(authorizations)
-      .where(
-        and(
-          eq(authorizations.personId, personId),
-          eq(authorizations.tenantId, user.tenantId),
-          isNull(authorizations.revokedAt),
-          gt(authorizations.expiresAt, new Date())
+      const [auth] = await tx
+        .select()
+        .from(authorizations)
+        .where(
+          and(
+            eq(authorizations.personId, personId),
+            eq(authorizations.tenantId, user.tenantId),
+            isNull(authorizations.revokedAt),
+            gt(authorizations.expiresAt, new Date())
+          )
         )
-      )
-      .orderBy(desc(authorizations.grantedAt))
-      .limit(1);
+        .orderBy(desc(authorizations.grantedAt))
+        .limit(1);
 
-    if (!auth) {
-      throw new Error('Enrollment blocked: valid non-expired authorization evidence is required.');
-    }
+      if (!auth) {
+        throw new Error('Enrollment blocked: valid non-expired authorization evidence is required.');
+      }
 
-    const model = await ensureTenantDefaults(user);
-    if (input.embedding.length !== model.embeddingDim) {
-      throw new Error(`Invalid embedding dimension (${input.embedding.length}; expected ${model.embeddingDim}).`);
-    }
+      const model = await ensureTenantDefaults(user);
+      if (input.embedding.length !== model.embeddingDim) {
+        throw new Error(`Invalid embedding dimension (${input.embedding.length}; expected ${model.embeddingDim}).`);
+      }
 
-    const encrypted = encryptEmbeddingVector(input.embedding);
-    const embeddingRef = `emb_${user.tenantId}_${personId}_${Date.now()}`;
+      const encrypted = encryptEmbeddingVector(input.embedding);
+      const embeddingRef = `emb_${user.tenantId}_${personId}_${Date.now()}`;
 
-    const [created] = await db
-      .insert(enrollments)
-      .values({
+      const [created] = await tx
+        .insert(enrollments)
+        .values({
+          tenantId: user.tenantId,
+          personId,
+          authorizationId: auth.id,
+          modelId: model.id,
+          embeddingRef,
+          embeddingEncrypted: encrypted,
+          embeddingVec: input.embedding,
+          imageRef: input.retainRawImage ? input.imageRef || null : null,
+          retainRawImage: input.retainRawImage,
+          qualityScore: input.qualityScore,
+          status: 'active',
+        })
+        .returning();
+
+      await appendAuditEvent({
         tenantId: user.tenantId,
-        personId,
-        authorizationId: auth.id,
-        modelId: model.id,
-        embeddingRef,
-        embeddingEncrypted: encrypted,
-        embeddingVec: input.embedding,
-        imageRef: input.retainRawImage ? input.imageRef || null : null,
-        retainRawImage: input.retainRawImage,
-        qualityScore: input.qualityScore,
-        status: 'active',
-      })
-      .returning();
+        actorId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'BIOMETRIC_ENROLLMENT_CREATED',
+        resourceType: 'enrollment',
+        resourceId: String(created.id),
+        metadata: {
+          personId,
+          authorizationId: auth.id,
+          modelKey: model.modelKey,
+          retainRawImage: input.retainRawImage,
+          qualityScore: input.qualityScore,
+        },
+      });
 
-    await appendAuditEvent({
-      tenantId: user.tenantId,
-      actorId: user.id,
-      actorEmail: user.email,
-      actorRole: user.role,
-      action: 'BIOMETRIC_ENROLLMENT_CREATED',
-      resourceType: 'enrollment',
-      resourceId: String(created.id),
-      metadata: {
-        personId,
-        authorizationId: auth.id,
-        modelKey: model.modelKey,
-        retainRawImage: input.retainRawImage,
-        qualityScore: input.qualityScore,
-      },
+      // Never return raw embeddingVec or embeddingEncrypted in API responses
+      return {
+        id: created.id,
+        tenantId: created.tenantId,
+        personId: created.personId,
+        authorizationId: created.authorizationId,
+        modelId: created.modelId,
+        embeddingRef: created.embeddingRef,
+        imageRef: created.retainRawImage ? created.imageRef : null,
+        retainRawImage: created.retainRawImage,
+        qualityScore: created.qualityScore,
+        status: created.status,
+        createdAt: created.createdAt,
+      };
     });
-
-    return created;
   } catch (error) {
     console.error('enrollPersonFace failed:', error);
     throw new Error(error instanceof Error ? error.message : 'Failed to enroll biometric template.', {
@@ -627,45 +642,47 @@ export async function revokeAuthorization(
   reason: string
 ) {
   try {
-    const [auth] = await db
-      .update(authorizations)
-      .set({
-        revokedAt: new Date(),
-        revocationReason: reason.trim() || 'Subject or admin consent withdrawal',
-      })
-      .where(and(eq(authorizations.id, authorizationId), eq(authorizations.tenantId, user.tenantId)))
-      .returning();
+    return await withTenantTransaction(user.tenantId, async (tx) => {
+      const [auth] = await tx
+        .update(authorizations)
+        .set({
+          revokedAt: new Date(),
+          revocationReason: reason.trim() || 'Subject or admin consent withdrawal',
+        })
+        .where(and(eq(authorizations.id, authorizationId), eq(authorizations.tenantId, user.tenantId)))
+        .returning();
 
-    if (!auth) return null;
+      if (!auth) return null;
 
-    // Immediately disable matching and purge active vector & raw image reference
-    await db
-      .update(enrollments)
-      .set({
-        status: 'revoked',
-        embeddingVec: null,
-        embeddingEncrypted: 'REVOKED_AND_PURGED',
-        imageRef: null,
-      })
-      .where(and(eq(enrollments.personId, auth.personId), eq(enrollments.tenantId, user.tenantId)));
+      // Immediately disable matching and purge active vector & encrypted template & raw image reference
+      await tx
+        .update(enrollments)
+        .set({
+          status: 'revoked',
+          embeddingVec: null,
+          embeddingEncrypted: 'REVOKED_AND_PURGED',
+          imageRef: null,
+        })
+        .where(and(eq(enrollments.personId, auth.personId), eq(enrollments.tenantId, user.tenantId)));
 
-    await db
-      .update(persons)
-      .set({ status: 'revoked' })
-      .where(and(eq(persons.id, auth.personId), eq(persons.tenantId, user.tenantId)));
+      await tx
+        .update(persons)
+        .set({ status: 'revoked' })
+        .where(and(eq(persons.id, auth.personId), eq(persons.tenantId, user.tenantId)));
 
-    await appendAuditEvent({
-      tenantId: user.tenantId,
-      actorId: user.id,
-      actorEmail: user.email,
-      actorRole: user.role,
-      action: 'AUTHORIZATION_REVOKED_AND_VECTOR_PURGED',
-      resourceType: 'authorization',
-      resourceId: String(authorizationId),
-      metadata: { personId: auth.personId, reason: auth.revocationReason },
+      await appendAuditEvent({
+        tenantId: user.tenantId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'AUTHORIZATION_REVOKED_AND_VECTOR_PURGED',
+        resourceType: 'authorization',
+        resourceId: String(authorizationId),
+        metadata: { personId: auth.personId, reason: auth.revocationReason },
+      });
+
+      return auth;
     });
-
-    return auth;
   } catch (error) {
     console.error('revokeAuthorization failed:', error);
     throw new Error('Failed to revoke authorization.', { cause: error });
@@ -1042,49 +1059,51 @@ export async function submitHumanReview(
       throw new Error('Reviewer rationale (minimum 8 characters) is mandatory.');
     }
 
-    const [matchRow] = await db
-      .select()
-      .from(matches)
-      .where(and(eq(matches.id, matchId), eq(matches.tenantId, user.tenantId)))
-      .limit(1);
+    return await withTenantTransaction(user.tenantId, async (tx) => {
+      const [matchRow] = await tx
+        .select()
+        .from(matches)
+        .where(and(eq(matches.id, matchId), eq(matches.tenantId, user.tenantId)))
+        .limit(1);
 
-    if (!matchRow) return null;
+      if (!matchRow) return null;
 
-    // Preserve immutable original score inside review record
-    const [review] = await db
-      .insert(reviews)
-      .values({
+      // Preserve immutable original score inside review record
+      const [review] = await tx
+        .insert(reviews)
+        .values({
+          tenantId: user.tenantId,
+          matchId,
+          reviewerId: user.id,
+          reviewerEmail: user.email,
+          decision,
+          reason: reason.trim(),
+          originalScore: matchRow.score,
+        })
+        .returning();
+
+      await tx
+        .update(matches)
+        .set({ status: decision })
+        .where(and(eq(matches.id, matchId), eq(matches.tenantId, user.tenantId)));
+
+      await appendAuditEvent({
         tenantId: user.tenantId,
-        matchId,
-        reviewerId: user.id,
-        reviewerEmail: user.email,
-        decision,
-        reason: reason.trim(),
-        originalScore: matchRow.score,
-      })
-      .returning();
+        actorId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'HUMAN_REVIEW_SUBMITTED',
+        resourceType: 'match',
+        resourceId: String(matchId),
+        metadata: {
+          decision,
+          originalScore: matchRow.score,
+          reasonLength: reason.trim().length,
+        },
+      });
 
-    await db
-      .update(matches)
-      .set({ status: decision })
-      .where(eq(matches.id, matchId));
-
-    await appendAuditEvent({
-      tenantId: user.tenantId,
-      actorId: user.id,
-      actorEmail: user.email,
-      actorRole: user.role,
-      action: 'HUMAN_REVIEW_SUBMITTED',
-      resourceType: 'match',
-      resourceId: String(matchId),
-      metadata: {
-        decision,
-        originalScore: matchRow.score,
-        reasonLength: reason.trim().length,
-      },
+      return review;
     });
-
-    return review;
   } catch (error) {
     console.error('submitHumanReview failed:', error);
     throw new Error(error instanceof Error ? error.message : 'Failed to submit human review.', {
@@ -1246,6 +1265,8 @@ export async function syncSourceConnector(
           mimeType: raw.mimeType,
           width: raw.width,
           height: raw.height,
+          checksumStatus: raw.checksumStatus,
+          checksumFailureReason: raw.checksumFailureReason,
           language: raw.language || 'und',
           country: raw.country || null,
           contentType: raw.contentType || 'image',
@@ -1425,32 +1446,93 @@ export async function listIndexJobs(tenantId: number) {
 
 export async function runRetentionPurge(user: DbUserContext) {
   try {
-    const now = new Date();
-    const expiredAuths = await db
-      .select()
-      .from(authorizations)
-      .where(
-        and(
-          eq(authorizations.tenantId, user.tenantId),
-          isNull(authorizations.revokedAt),
-          lte(authorizations.expiresAt, now)
-        )
-      );
+    return await withTenantTransaction(user.tenantId, async (tx) => {
+      const now = new Date();
+      const expiredAuths = await tx
+        .select()
+        .from(authorizations)
+        .where(
+          and(
+            eq(authorizations.tenantId, user.tenantId),
+            isNull(authorizations.revokedAt),
+            lte(authorizations.expiresAt, now)
+          )
+        );
 
-    let expiredEnrollmentsCount = 0;
-    for (const a of expiredAuths) {
-      const updated = await db
-        .update(enrollments)
-        .set({ status: 'expired', embeddingVec: null, embeddingEncrypted: 'EXPIRED_PURGED', imageRef: null })
-        .where(and(eq(enrollments.authorizationId, a.id), eq(enrollments.status, 'active')))
+      let expiredEnrollmentsCount = 0;
+      for (const a of expiredAuths) {
+        const updated = await tx
+          .update(enrollments)
+          .set({ status: 'expired', embeddingVec: null, embeddingEncrypted: 'EXPIRED_PURGED', imageRef: null })
+          .where(and(eq(enrollments.authorizationId, a.id), eq(enrollments.tenantId, user.tenantId), eq(enrollments.status, 'active')))
+          .returning();
+        expiredEnrollmentsCount += updated.length;
+      }
+
+      const expiredProbes = await tx
+        .update(probes)
+        .set({ fileRef: 'PURGED_PER_RETENTION_POLICY' })
+        .where(and(eq(probes.tenantId, user.tenantId), lte(probes.deleteAfter, now)))
         .returning();
-      expiredEnrollmentsCount += updated.length;
-    }
 
-    const expiredProbes = await db
-      .update(probes)
-      .set({ fileRef: 'PURGED_PER_RETENTION_POLICY' })
-      .where(and(eq(probes.tenantId, user.tenantId), lte(probes.deleteAfter, now)))
+      await appendAuditEvent({
+        tenantId: user.tenantId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'RETENTION_CLEANUP_EXECUTED',
+        resourceType: 'retention_job',
+        resourceId: `job_${Date.now()}`,
+        metadata: {
+          expiredEnrollmentsPurged: expiredEnrollmentsCount,
+          expiredProbesPurged: expiredProbes.length,
+        },
+      });
+
+      return {
+        expiredEnrollmentsPurged: expiredEnrollmentsCount,
+        expiredProbesPurged: expiredProbes.length,
+        executedAt: now.toISOString(),
+      };
+    });
+  } catch (error) {
+    console.error('runRetentionPurge failed:', error);
+    throw new Error('Failed to execute retention cleanup.', { cause: error });
+  }
+}
+
+export async function deletePersonAndBiometrics(user: DbUserContext, personId: number) {
+  return withTenantTransaction(user.tenantId, async (tx) => {
+    const [person] = await tx
+      .select()
+      .from(persons)
+      .where(and(eq(persons.id, personId), eq(persons.tenantId, user.tenantId)))
+      .limit(1);
+
+    if (!person) return null;
+
+    await tx
+      .update(enrollments)
+      .set({
+        status: 'deleted',
+        embeddingVec: null,
+        embeddingEncrypted: 'DELETED_BY_SUBJECT_OR_ADMIN',
+        imageRef: null,
+      })
+      .where(and(eq(enrollments.personId, personId), eq(enrollments.tenantId, user.tenantId)));
+
+    await tx
+      .update(authorizations)
+      .set({
+        revokedAt: new Date(),
+        revocationReason: 'Complete biometric erasure requested',
+      })
+      .where(and(eq(authorizations.personId, personId), eq(authorizations.tenantId, user.tenantId), isNull(authorizations.revokedAt)));
+
+    const [deleted] = await tx
+      .update(persons)
+      .set({ status: 'deleted' })
+      .where(and(eq(persons.id, personId), eq(persons.tenantId, user.tenantId)))
       .returning();
 
     await appendAuditEvent({
@@ -1458,24 +1540,14 @@ export async function runRetentionPurge(user: DbUserContext) {
       actorId: user.id,
       actorEmail: user.email,
       actorRole: user.role,
-      action: 'RETENTION_CLEANUP_EXECUTED',
-      resourceType: 'retention_job',
-      resourceId: `job_${Date.now()}`,
-      metadata: {
-        expiredEnrollmentsPurged: expiredEnrollmentsCount,
-        expiredProbesPurged: expiredProbes.length,
-      },
+      action: 'PERSON_BIOMETRICS_DELETED',
+      resourceType: 'person',
+      resourceId: String(personId),
+      metadata: { externalRef: person.externalRef },
     });
 
-    return {
-      expiredEnrollmentsPurged: expiredEnrollmentsCount,
-      expiredProbesPurged: expiredProbes.length,
-      executedAt: now.toISOString(),
-    };
-  } catch (error) {
-    console.error('runRetentionPurge failed:', error);
-    throw new Error('Failed to execute retention cleanup.', { cause: error });
-  }
+    return deleted;
+  });
 }
 
 export async function listModelVersions() {
@@ -1488,38 +1560,40 @@ export async function listModelVersions() {
 }
 
 export async function rotateTenantEncryptionKeys(user: DbUserContext) {
-  const rows = await db
-    .select({
-      id: enrollments.id,
-      embeddingEncrypted: enrollments.embeddingEncrypted,
-    })
-    .from(enrollments)
-    .where(and(eq(enrollments.tenantId, user.tenantId), eq(enrollments.status, 'active')));
+  return withTenantTransaction(user.tenantId, async (tx) => {
+    const rows = await tx
+      .select({
+        id: enrollments.id,
+        embeddingEncrypted: enrollments.embeddingEncrypted,
+      })
+      .from(enrollments)
+      .where(and(eq(enrollments.tenantId, user.tenantId), eq(enrollments.status, 'active')));
 
-  let rotatedCount = 0;
-  let activeKeyId = 'k1';
-  for (const row of rows) {
-    const res = rotateEmbeddingEnvelope(row.embeddingEncrypted);
-    activeKeyId = res.keyId;
-    if (res.rotated) {
-      await db
-        .update(enrollments)
-        .set({ embeddingEncrypted: res.envelope })
-        .where(eq(enrollments.id, row.id));
-      rotatedCount++;
+    let rotatedCount = 0;
+    let activeKeyId = 'k1';
+    for (const row of rows) {
+      const res = rotateEmbeddingEnvelope(row.embeddingEncrypted);
+      activeKeyId = res.keyId;
+      if (res.rotated) {
+        await tx
+          .update(enrollments)
+          .set({ embeddingEncrypted: res.envelope })
+          .where(and(eq(enrollments.id, row.id), eq(enrollments.tenantId, user.tenantId)));
+        rotatedCount++;
+      }
     }
-  }
 
-  await appendAuditEvent({
-    tenantId: user.tenantId,
-    actorId: user.id,
-    actorEmail: user.email,
-    actorRole: user.role,
-    action: 'ENCRYPTION_KEYS_ROTATED',
-    resourceType: 'tenant_keyring',
-    resourceId: String(user.tenantId),
-    metadata: { activeKeyId, inspectedCount: rows.length, rotatedCount },
+    await appendAuditEvent({
+      tenantId: user.tenantId,
+      actorId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'ENCRYPTION_KEYS_ROTATED',
+      resourceType: 'tenant_keyring',
+      resourceId: String(user.tenantId),
+      metadata: { activeKeyId, inspectedCount: rows.length, rotatedCount },
+    });
+
+    return { activeKeyId, inspectedCount: rows.length, rotatedCount };
   });
-
-  return { activeKeyId, inspectedCount: rows.length, rotatedCount };
 }
