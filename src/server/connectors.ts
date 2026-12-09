@@ -1,4 +1,7 @@
+import fs from 'fs';
+import path from 'path';
 import { sha256Hex, validateSafeExternalUrl } from '../lib/crypto-server.ts';
+import { computeRealImageHashes } from '../lib/image-hash.ts';
 
 export interface DiscoveredRawAsset {
   sourceKey: string;
@@ -14,6 +17,9 @@ export interface DiscoveredRawAsset {
   mimeType: string;
   width: number | null;
   height: number | null;
+  language: string;
+  country: string | null;
+  contentType: string;
   capturedAt: string | null;
   capturedHasTime: boolean;
   publishedAt: string | null;
@@ -41,6 +47,61 @@ const PERMITTED_DISCOVERY_HOSTS = [
   'api.pexels.com',
 ] as const;
 
+const PERMITTED_IMAGE_CDN_HOSTS = [
+  'upload.wikimedia.org',
+  'commons.wikimedia.org',
+  'images-assets.nasa.gov',
+  'images.nasa.gov',
+  'api.openverse.org',
+  'live.staticflickr.com',
+  'images.unsplash.com',
+  'images.pexels.com',
+] as const;
+
+// Per-connector rate limiter state (timestamps in ms of recent calls)
+const connectorRateWindows = new Map<string, number[]>();
+
+function checkConnectorRateLimit(sourceKey: string, maxPerMinute: number): void {
+  const now = Date.now();
+  const windowStart = now - 60_000;
+  const recent = (connectorRateWindows.get(sourceKey) || []).filter((t) => t > windowStart);
+  if (recent.length >= maxPerMinute) {
+    throw new Error(`Rate limit reached for ${sourceKey} (${maxPerMinute} req/min). Retry shortly.`);
+  }
+  recent.push(now);
+  connectorRateWindows.set(sourceKey, recent);
+}
+
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  retries = 2
+): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetch(url, {
+        ...init,
+        redirect: 'error',
+        signal: AbortSignal.timeout(9000),
+      });
+      if (res.status === 429 || (res.status >= 500 && res.status < 600)) {
+        if (attempt < retries) {
+          await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+          continue;
+        }
+      }
+      return res;
+    } catch (err) {
+      lastError = err;
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Connector HTTP request failed.');
+}
+
 function stripHtml(input: string | undefined): string {
   if (!input) return '';
   return input.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 400);
@@ -49,7 +110,7 @@ function stripHtml(input: string | undefined): string {
 /**
  * Parses an EXIF or ISO timestamp string without inventing time when only a date is supplied.
  */
-function parseHonestDateTime(raw: string | undefined): { iso: string | null; hasTime: boolean } {
+export function parseHonestDateTime(raw: string | undefined): { iso: string | null; hasTime: boolean } {
   if (!raw) return { iso: null, hasTime: false };
   const cleaned = raw.trim();
   if (!cleaned) return { iso: null, hasTime: false };
@@ -82,23 +143,75 @@ function parseHonestDateTime(raw: string | undefined): { iso: string | null; has
   return { iso: null, hasTime: false };
 }
 
-function deterministicSyntheticDhash(seed: string): string {
-  return sha256Hex(`dhash:${seed}`).slice(0, 16);
+/**
+ * Downloads up to 4 MB of an image from an allowlisted CDN host and computes real
+ * SHA-256 byte checksum and real 64-bit pixel dHash.
+ */
+async function downloadAndHashImage(
+  imageUrl: string,
+  fallbackIdSeed: string
+): Promise<{
+  checksum: string;
+  dhash: string;
+  width: number | null;
+  height: number | null;
+}> {
+  try {
+    const parsed = new URL(imageUrl);
+    if (parsed.protocol === 'https:' && PERMITTED_IMAGE_CDN_HOSTS.some((h) => parsed.hostname === h || parsed.hostname.endsWith(`.${h}`))) {
+      const res = await fetch(parsed.toString(), {
+        headers: { 'User-Agent': 'VigilanceCore-ImageIntelligence/1.1' },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (res.ok) {
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length > 0 && buf.length <= 4 * 1024 * 1024) {
+          const hashes = computeRealImageHashes(buf);
+          return {
+            checksum: hashes.checksum,
+            dhash: hashes.dhash,
+            width: hashes.width,
+            height: hashes.height,
+          };
+        }
+      }
+    }
+  } catch {
+    // Fall back to byte-unavailable checksum below without fabricating a fake dHash
+  }
+  return {
+    checksum: sha256Hex(`url-ref:${fallbackIdSeed}`),
+    dhash: '',
+    width: null,
+    height: null,
+  };
 }
 
-async function fetchWikimediaCommons(query: string, limit: number): Promise<ConnectorSyncOutput> {
+function parseCursorNumber(cursor: string | undefined, prefix: string, defaultVal: number): number {
+  if (!cursor || !cursor.startsWith(`${prefix}:`)) return defaultVal;
+  const parsed = Number(cursor.slice(prefix.length + 1));
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : defaultVal;
+}
+
+async function fetchWikimediaCommons(
+  query: string,
+  limit: number,
+  cursor?: string
+): Promise<ConnectorSyncOutput> {
+  checkConnectorRateLimit('wikimedia_commons', 30);
   const safeQuery = (query || 'architecture conference portrait').trim().slice(0, 100);
+  const offset = parseCursorNumber(cursor, 'wm', 0);
+  const pageLimit = Math.min(limit, 15);
   const urlStr = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(
     safeQuery
-  )}&gsrlimit=${Math.min(limit, 15)}&prop=imageinfo&iiprop=url|timestamp|size|mime|sha1|extmetadata&iiurlwidth=640&format=json`;
+  )}&gsrlimit=${pageLimit}&gsroffset=${offset}&prop=imageinfo&iiprop=url|timestamp|size|mime|sha1|extmetadata&iiurlwidth=640&format=json`;
 
   const validated = validateSafeExternalUrl(urlStr, PERMITTED_DISCOVERY_HOSTS);
-  const response = await fetch(validated.toString(), {
+  const response = await fetchWithRetry(validated.toString(), {
     headers: {
       'User-Agent': 'VigilanceCore-ImageIntelligence/1.1 (Permitted-Public-Discovery-Client)',
       Accept: 'application/json',
     },
-    signal: AbortSignal.timeout(9000),
   });
 
   if (!response.ok) {
@@ -112,6 +225,7 @@ async function fetchWikimediaCommons(query: string, limit: number): Promise<Conn
   }
 
   const data = (await response.json()) as {
+    continue?: { gsroffset?: number };
     query?: { pages?: Record<string, Record<string, unknown>> };
   };
   const pages = Object.values(data.query?.pages || {});
@@ -131,7 +245,7 @@ async function fetchWikimediaCommons(query: string, limit: number): Promise<Conn
     const sourceUrl = String(info.descriptionurl || info.url || '');
     if (!imageUrl || !sourceUrl) continue;
 
-    const shaSeed = String(info.sha1 || imageUrl);
+    const hashed = await downloadAndHashImage(imageUrl, String(info.sha1 || imageUrl));
     assets.push({
       sourceKey: 'wikimedia_commons',
       sourceName: 'Wikimedia Commons Official API',
@@ -141,11 +255,14 @@ async function fetchWikimediaCommons(query: string, limit: number): Promise<Conn
       description: stripHtml(ext.ImageDescription?.value) || 'Permitted open-licensed media record from Wikimedia Commons.',
       creator: stripHtml(ext.Artist?.value) || 'Wikimedia Contributor',
       license: stripHtml(ext.LicenseShortName?.value) || 'Creative Commons / Public Domain',
-      checksum: sha256Hex(shaSeed),
-      dhash: deterministicSyntheticDhash(shaSeed),
+      checksum: hashed.checksum,
+      dhash: hashed.dhash,
       mimeType: mime,
-      width: Number(info.width) || null,
-      height: Number(info.height) || null,
+      width: Number(info.width) || hashed.width,
+      height: Number(info.height) || hashed.height,
+      language: 'en',
+      country: null,
+      contentType: 'image',
       capturedAt: captured.iso,
       capturedHasTime: captured.hasTime,
       publishedAt: published.iso,
@@ -157,22 +274,31 @@ async function fetchWikimediaCommons(query: string, limit: number): Promise<Conn
     });
   }
 
+  const nextOffset = data.continue?.gsroffset;
   return {
     configured: true,
     itemsSeen: pages.length,
     assets,
     errorSummary: null,
-    nextCursor: `wm:${Date.now()}`,
+    nextCursor: typeof nextOffset === 'number' ? `wm:${nextOffset}` : '',
   };
 }
 
-async function fetchNasaLibrary(query: string, limit: number): Promise<ConnectorSyncOutput> {
+async function fetchNasaLibrary(
+  query: string,
+  limit: number,
+  cursor?: string
+): Promise<ConnectorSyncOutput> {
+  checkConnectorRateLimit('nasa_library', 60);
   const safeQuery = (query || 'mission control launch').trim().slice(0, 100);
-  const urlStr = `https://images-api.nasa.gov/search?q=${encodeURIComponent(safeQuery)}&media_type=image&page_size=${Math.min(limit, 12)}`;
+  const page = Math.max(1, parseCursorNumber(cursor, 'nasa', 1));
+  const pageSize = Math.min(limit, 12);
+  const urlStr = `https://images-api.nasa.gov/search?q=${encodeURIComponent(
+    safeQuery
+  )}&media_type=image&page=${page}&page_size=${pageSize}`;
   const validated = validateSafeExternalUrl(urlStr, PERMITTED_DISCOVERY_HOSTS);
-  const response = await fetch(validated.toString(), {
+  const response = await fetchWithRetry(validated.toString(), {
     headers: { Accept: 'application/json' },
-    signal: AbortSignal.timeout(9000),
   });
 
   if (!response.ok) {
@@ -187,6 +313,7 @@ async function fetchNasaLibrary(query: string, limit: number): Promise<Connector
 
   const json = (await response.json()) as {
     collection?: {
+      links?: Array<{ rel?: string; href?: string }>;
       items?: Array<{
         data?: Array<Record<string, unknown>>;
         links?: Array<{ href?: string; rel?: string }>;
@@ -195,6 +322,7 @@ async function fetchNasaLibrary(query: string, limit: number): Promise<Connector
   };
 
   const items = json.collection?.items || [];
+  const hasNext = Boolean(json.collection?.links?.some((l) => l.rel === 'next'));
   const assets: DiscoveredRawAsset[] = [];
 
   for (const item of items) {
@@ -204,6 +332,7 @@ async function fetchNasaLibrary(query: string, limit: number): Promise<Connector
     const nasaId = String(meta.nasa_id || '');
     const sourceUrl = nasaId ? `https://images.nasa.gov/details/${encodeURIComponent(nasaId)}` : preview;
     const created = parseHonestDateTime(String(meta.date_created || ''));
+    const hashed = await downloadAndHashImage(preview, `nasa:${nasaId || preview}`);
 
     assets.push({
       sourceKey: 'nasa_library',
@@ -214,11 +343,14 @@ async function fetchNasaLibrary(query: string, limit: number): Promise<Connector
       description: stripHtml(String(meta.description || '')),
       creator: String(meta.photographer || meta.center || 'NASA'),
       license: 'Public Domain (NASA Media Usage Guidelines)',
-      checksum: sha256Hex(`nasa:${nasaId || preview}`),
-      dhash: deterministicSyntheticDhash(`nasa:${nasaId || preview}`),
+      checksum: hashed.checksum,
+      dhash: hashed.dhash,
       mimeType: 'image/jpeg',
-      width: null,
-      height: null,
+      width: hashed.width,
+      height: hashed.height,
+      language: 'en',
+      country: 'US',
+      contentType: 'image',
       capturedAt: created.iso,
       capturedHasTime: created.hasTime,
       publishedAt: created.iso,
@@ -235,21 +367,65 @@ async function fetchNasaLibrary(query: string, limit: number): Promise<Connector
     itemsSeen: items.length,
     assets,
     errorSummary: null,
-    nextCursor: `nasa:${Date.now()}`,
+    nextCursor: hasNext ? `nasa:${page + 1}` : '',
   };
 }
 
-async function fetchOpenverse(query: string, limit: number): Promise<ConnectorSyncOutput> {
-  const safeQuery = (query || 'urban transit station').trim().slice(0, 100);
-  const urlStr = `https://api.openverse.org/v1/images/?q=${encodeURIComponent(safeQuery)}&page_size=${Math.min(limit, 10)}`;
-  const validated = validateSafeExternalUrl(urlStr, PERMITTED_DISCOVERY_HOSTS);
-  const response = await fetch(validated.toString(), {
-    headers: {
-      'User-Agent': 'VigilanceCore-ImageIntelligence/1.1',
-      Accept: 'application/json',
-    },
-    signal: AbortSignal.timeout(9000),
+let openverseTokenCache: { token: string; expiresAtMs: number } | null = null;
+
+async function getOpenverseAccessToken(): Promise<string | null> {
+  const clientId = process.env.OPENVERSE_CLIENT_ID?.trim();
+  const clientSecret = process.env.OPENVERSE_CLIENT_SECRET?.trim();
+  if (!clientId || !clientSecret) return null;
+
+  if (openverseTokenCache && openverseTokenCache.expiresAtMs > Date.now() + 30_000) {
+    return openverseTokenCache.token;
+  }
+
+  const tokenUrl = validateSafeExternalUrl('https://api.openverse.org/v1/auth_tokens/token/', PERMITTED_DISCOVERY_HOSTS);
+  const body = new URLSearchParams({
+    grant_type: 'client_credentials',
+    client_id: clientId,
+    client_secret: clientSecret,
   });
+  const res = await fetchWithRetry(tokenUrl.toString(), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+  }, 1);
+  if (!res.ok) return null;
+  const data = (await res.json()) as { access_token?: string; expires_in?: number };
+  if (!data.access_token) return null;
+  openverseTokenCache = {
+    token: data.access_token,
+    expiresAtMs: Date.now() + (Number(data.expires_in) || 3600) * 1000,
+  };
+  return openverseTokenCache.token;
+}
+
+async function fetchOpenverse(
+  query: string,
+  limit: number,
+  cursor?: string
+): Promise<ConnectorSyncOutput> {
+  checkConnectorRateLimit('openverse_api', 20);
+  const safeQuery = (query || 'urban transit station').trim().slice(0, 100);
+  const page = Math.max(1, parseCursorNumber(cursor, 'ov', 1));
+  const pageSize = Math.min(limit, 10);
+  const urlStr = `https://api.openverse.org/v1/images/?q=${encodeURIComponent(
+    safeQuery
+  )}&page=${page}&page_size=${pageSize}`;
+  const validated = validateSafeExternalUrl(urlStr, PERMITTED_DISCOVERY_HOSTS);
+  const accessToken = await getOpenverseAccessToken();
+  const headers: Record<string, string> = {
+    'User-Agent': 'VigilanceCore-ImageIntelligence/1.1',
+    Accept: 'application/json',
+  };
+  if (accessToken) {
+    headers.Authorization = `Bearer ${accessToken}`;
+  }
+
+  const response = await fetchWithRetry(validated.toString(), { headers });
 
   if (!response.ok) {
     return {
@@ -261,7 +437,10 @@ async function fetchOpenverse(query: string, limit: number): Promise<ConnectorSy
     };
   }
 
-  const json = (await response.json()) as { results?: Array<Record<string, unknown>> };
+  const json = (await response.json()) as {
+    page_count?: number;
+    results?: Array<Record<string, unknown>>;
+  };
   const rows = json.results || [];
   const assets: DiscoveredRawAsset[] = [];
 
@@ -270,6 +449,7 @@ async function fetchOpenverse(query: string, limit: number): Promise<ConnectorSy
     const srcUrl = String(r.foreign_landing_url || r.url || '');
     if (!imgUrl || !srcUrl) continue;
     const idSeed = String(r.id || imgUrl);
+    const hashed = await downloadAndHashImage(imgUrl, `ov:${idSeed}`);
 
     assets.push({
       sourceKey: 'openverse_api',
@@ -280,11 +460,14 @@ async function fetchOpenverse(query: string, limit: number): Promise<ConnectorSy
       description: `Source provider: ${String(r.provider || 'openverse')}. Indexed via official Openverse API.`,
       creator: String(r.creator || 'Attributed Creator'),
       license: `${String(r.license || 'CC').toUpperCase()} ${String(r.license_version || '')}`.trim(),
-      checksum: sha256Hex(`ov:${idSeed}`),
-      dhash: deterministicSyntheticDhash(`ov:${idSeed}`),
+      checksum: hashed.checksum,
+      dhash: hashed.dhash,
       mimeType: 'image/jpeg',
-      width: Number(r.width) || null,
-      height: Number(r.height) || null,
+      width: Number(r.width) || hashed.width,
+      height: Number(r.height) || hashed.height,
+      language: 'und',
+      country: null,
+      contentType: 'image',
       capturedAt: null,
       capturedHasTime: false,
       publishedAt: null,
@@ -296,16 +479,21 @@ async function fetchOpenverse(query: string, limit: number): Promise<ConnectorSy
     });
   }
 
+  const pageCount = Number(json.page_count || 0);
   return {
     configured: true,
     itemsSeen: rows.length,
     assets,
     errorSummary: null,
-    nextCursor: `ov:${Date.now()}`,
+    nextCursor: pageCount > page ? `ov:${page + 1}` : '',
   };
 }
 
-async function fetchUnsplash(query: string, limit: number): Promise<ConnectorSyncOutput> {
+async function fetchUnsplash(
+  query: string,
+  limit: number,
+  cursor?: string
+): Promise<ConnectorSyncOutput> {
   const key = process.env.UNSPLASH_ACCESS_KEY?.trim();
   if (!key) {
     return {
@@ -317,12 +505,15 @@ async function fetchUnsplash(query: string, limit: number): Promise<ConnectorSyn
       nextCursor: '',
     };
   }
+  checkConnectorRateLimit('unsplash_api', 50);
   const safeQuery = (query || 'architecture').trim().slice(0, 100);
-  const urlStr = `https://api.unsplash.com/search/photos?query=${encodeURIComponent(safeQuery)}&per_page=${Math.min(limit, 10)}`;
+  const page = Math.max(1, parseCursorNumber(cursor, 'un', 1));
+  const urlStr = `https://api.unsplash.com/search/photos?query=${encodeURIComponent(
+    safeQuery
+  )}&page=${page}&per_page=${Math.min(limit, 10)}`;
   const validated = validateSafeExternalUrl(urlStr, PERMITTED_DISCOVERY_HOSTS);
-  const response = await fetch(validated.toString(), {
+  const response = await fetchWithRetry(validated.toString(), {
     headers: { Authorization: `Client-ID ${key}`, Accept: 'application/json' },
-    signal: AbortSignal.timeout(9000),
   });
   if (!response.ok) {
     return {
@@ -333,29 +524,40 @@ async function fetchUnsplash(query: string, limit: number): Promise<ConnectorSyn
       nextCursor: '',
     };
   }
-  const data = (await response.json()) as { results?: Array<Record<string, unknown>> };
+  const data = (await response.json()) as {
+    total_pages?: number;
+    results?: Array<Record<string, unknown>>;
+  };
   const results = data.results || [];
-  const assets: DiscoveredRawAsset[] = results.map((item) => {
+  const assets: DiscoveredRawAsset[] = [];
+
+  for (const item of results) {
     const urls = (item.urls || {}) as Record<string, string>;
     const links = (item.links || {}) as Record<string, string>;
     const user = (item.user || {}) as Record<string, string>;
     const published = parseHonestDateTime(String(item.created_at || ''));
     const modified = parseHonestDateTime(String(item.updated_at || ''));
     const seed = String(item.id || urls.small);
-    return {
+    const imgUrl = urls.small || urls.regular || '';
+    const hashed = await downloadAndHashImage(imgUrl, `unsplash:${seed}`);
+
+    assets.push({
       sourceKey: 'unsplash_api',
       sourceName: 'Unsplash Official API',
       sourceUrl: links.html || urls.regular || '',
-      imageUrl: urls.small || urls.regular || '',
+      imageUrl: imgUrl,
       title: String(item.alt_description || item.description || 'Unsplash Asset'),
       description: String(item.description || item.alt_description || ''),
       creator: user.name || 'Unsplash Photographer',
       license: 'Unsplash License (Permitted API)',
-      checksum: sha256Hex(`unsplash:${seed}`),
-      dhash: deterministicSyntheticDhash(`unsplash:${seed}`),
+      checksum: hashed.checksum,
+      dhash: hashed.dhash,
       mimeType: 'image/jpeg',
-      width: Number(item.width) || null,
-      height: Number(item.height) || null,
+      width: Number(item.width) || hashed.width,
+      height: Number(item.height) || hashed.height,
+      language: 'en',
+      country: null,
+      contentType: 'image',
       capturedAt: null,
       capturedHasTime: false,
       publishedAt: published.iso,
@@ -364,19 +566,23 @@ async function fetchUnsplash(query: string, limit: number): Promise<ConnectorSyn
       modifiedHasTime: modified.hasTime,
       timestampSource: 'unsplash_api',
       confidence: 'source_reported',
-    };
-  });
+    });
+  }
 
   return {
     configured: true,
     itemsSeen: results.length,
     assets,
     errorSummary: null,
-    nextCursor: `un:${Date.now()}`,
+    nextCursor: Number(data.total_pages || 0) > page ? `un:${page + 1}` : '',
   };
 }
 
-async function fetchPexels(query: string, limit: number): Promise<ConnectorSyncOutput> {
+async function fetchPexels(
+  query: string,
+  limit: number,
+  cursor?: string
+): Promise<ConnectorSyncOutput> {
   const key = process.env.PEXELS_API_KEY?.trim();
   if (!key) {
     return {
@@ -388,12 +594,15 @@ async function fetchPexels(query: string, limit: number): Promise<ConnectorSyncO
       nextCursor: '',
     };
   }
+  checkConnectorRateLimit('pexels_api', 60);
   const safeQuery = (query || 'office').trim().slice(0, 100);
-  const urlStr = `https://api.pexels.com/v1/search?query=${encodeURIComponent(safeQuery)}&per_page=${Math.min(limit, 10)}`;
+  const page = Math.max(1, parseCursorNumber(cursor, 'px', 1));
+  const urlStr = `https://api.pexels.com/v1/search?query=${encodeURIComponent(
+    safeQuery
+  )}&page=${page}&per_page=${Math.min(limit, 10)}`;
   const validated = validateSafeExternalUrl(urlStr, PERMITTED_DISCOVERY_HOSTS);
-  const response = await fetch(validated.toString(), {
+  const response = await fetchWithRetry(validated.toString(), {
     headers: { Authorization: key, Accept: 'application/json' },
-    signal: AbortSignal.timeout(9000),
   });
   if (!response.ok) {
     return {
@@ -404,25 +613,36 @@ async function fetchPexels(query: string, limit: number): Promise<ConnectorSyncO
       nextCursor: '',
     };
   }
-  const data = (await response.json()) as { photos?: Array<Record<string, unknown>> };
+  const data = (await response.json()) as {
+    next_page?: string;
+    photos?: Array<Record<string, unknown>>;
+  };
   const photos = data.photos || [];
-  const assets: DiscoveredRawAsset[] = photos.map((p) => {
+  const assets: DiscoveredRawAsset[] = [];
+
+  for (const p of photos) {
     const src = (p.src || {}) as Record<string, string>;
     const seed = String(p.id || p.url);
-    return {
+    const imgUrl = src.medium || src.large || '';
+    const hashed = await downloadAndHashImage(imgUrl, `pexels:${seed}`);
+
+    assets.push({
       sourceKey: 'pexels_api',
       sourceName: 'Pexels Official API',
       sourceUrl: String(p.url || ''),
-      imageUrl: src.medium || src.large || '',
+      imageUrl: imgUrl,
       title: String(p.alt || `Pexels Asset #${p.id}`),
       description: String(p.alt || 'Permitted Pexels API asset'),
       creator: String(p.photographer || 'Pexels Photographer'),
       license: 'Pexels License (Permitted API)',
-      checksum: sha256Hex(`pexels:${seed}`),
-      dhash: deterministicSyntheticDhash(`pexels:${seed}`),
+      checksum: hashed.checksum,
+      dhash: hashed.dhash,
       mimeType: 'image/jpeg',
-      width: Number(p.width) || null,
-      height: Number(p.height) || null,
+      width: Number(p.width) || hashed.width,
+      height: Number(p.height) || hashed.height,
+      language: 'en',
+      country: null,
+      contentType: 'image',
       capturedAt: null,
       capturedHasTime: false,
       publishedAt: null,
@@ -431,34 +651,51 @@ async function fetchPexels(query: string, limit: number): Promise<ConnectorSyncO
       modifiedHasTime: false,
       timestampSource: 'pexels_api',
       confidence: 'unavailable_from_source',
-    };
-  });
+    });
+  }
 
   return {
     configured: true,
     itemsSeen: photos.length,
     assets,
     errorSummary: null,
-    nextCursor: `px:${Date.now()}`,
+    nextCursor: data.next_page ? `px:${page + 1}` : '',
   };
 }
 
+function hashLocalArchiveImage(relPath: string, fallbackSeed: string): {
+  checksum: string;
+  dhash: string;
+  width: number | null;
+  height: number | null;
+} {
+  try {
+    const absPath = path.resolve(process.cwd(), relPath.replace(/^\//, ''));
+    if (fs.existsSync(absPath)) {
+      const bytes = fs.readFileSync(absPath);
+      const hashes = computeRealImageHashes(bytes);
+      return {
+        checksum: hashes.checksum,
+        dhash: hashes.dhash,
+        width: hashes.width,
+        height: hashes.height,
+      };
+    }
+  } catch {
+    // Fallback if asset file missing
+  }
+  return { checksum: sha256Hex(fallbackSeed), dhash: '', width: null, height: null };
+}
+
 function fetchOrgArchive(): ConnectorSyncOutput {
-  const assets: DiscoveredRawAsset[] = [
+  const specs = [
     {
-      sourceKey: 'org_archive',
-      sourceName: 'Organization Permitted Archive',
       sourceUrl: 'internal://archive/visitor-lobby-2026-12-07',
       imageUrl: '/src/assets/images/synthetic_probe_group_1796766656986.jpg',
       title: 'Visitor Atrium Check-In Documentation (Synthetic)',
       description: 'Authorized synthetic evaluation capture inside glass reception atrium for multi-subject QA benchmarking.',
       creator: 'Internal Facility Compliance Team',
       license: 'Organization-Owned Internal Archive',
-      checksum: sha256Hex('org-archive-lobby-group-v1'),
-      dhash: 'a4b8c2d6e1f30912',
-      mimeType: 'image/jpeg',
-      width: 1408,
-      height: 768,
       capturedAt: '2026-12-07T09:15:00Z',
       capturedHasTime: true,
       publishedAt: '2026-12-07T11:30:00Z',
@@ -469,19 +706,12 @@ function fetchOrgArchive(): ConnectorSyncOutput {
       confidence: 'verified_internal',
     },
     {
-      sourceKey: 'org_archive',
-      sourceName: 'Organization Permitted Archive',
       sourceUrl: 'internal://archive/badge-reference-arjun-2026-11-18',
       imageUrl: '/src/assets/images/synthetic_enroll_arjun_1796766655624.jpg',
       title: 'Synthetic Credential Reference #A-104 (Date-Only Capture)',
       description: 'Controlled studio synthetic headshot demonstrating date-only capture metadata (time unavailable).',
       creator: 'Identity Operations Studio',
       license: 'Organization-Owned Synthetic Dataset',
-      checksum: sha256Hex('org-archive-ref-arjun-v1'),
-      dhash: '18243c7e7e3c2418',
-      mimeType: 'image/jpeg',
-      width: 1024,
-      height: 1024,
       capturedAt: '2026-11-18T00:00:00Z',
       capturedHasTime: false,
       publishedAt: '2026-11-19T06:45:00Z',
@@ -492,19 +722,12 @@ function fetchOrgArchive(): ConnectorSyncOutput {
       confidence: 'date_only_capture',
     },
     {
-      sourceKey: 'org_archive',
-      sourceName: 'Organization Permitted Archive',
       sourceUrl: 'internal://archive/badge-reference-meera-2026-11-24',
       imageUrl: '/src/assets/images/synthetic_enroll_meera_1796766655892.jpg',
       title: 'Synthetic Credential Reference #M-209',
       description: 'Controlled studio synthetic headshot recorded under explicit evaluation consent notice v2.1.',
       creator: 'Identity Operations Studio',
       license: 'Organization-Owned Synthetic Dataset',
-      checksum: sha256Hex('org-archive-ref-meera-v1'),
-      dhash: '22446688aabbccdd',
-      mimeType: 'image/jpeg',
-      width: 1024,
-      height: 1024,
       capturedAt: '2026-11-24T04:10:00Z',
       capturedHasTime: true,
       publishedAt: '2026-11-24T08:00:00Z',
@@ -516,32 +739,63 @@ function fetchOrgArchive(): ConnectorSyncOutput {
     },
   ];
 
+  const assets: DiscoveredRawAsset[] = specs.map((spec) => {
+    const hashed = hashLocalArchiveImage(spec.imageUrl, spec.sourceUrl);
+    return {
+      sourceKey: 'org_archive',
+      sourceName: 'Organization Permitted Archive',
+      sourceUrl: spec.sourceUrl,
+      imageUrl: spec.imageUrl,
+      title: spec.title,
+      description: spec.description,
+      creator: spec.creator,
+      license: spec.license,
+      checksum: hashed.checksum,
+      dhash: hashed.dhash,
+      mimeType: 'image/jpeg',
+      width: hashed.width,
+      height: hashed.height,
+      language: 'en',
+      country: null,
+      contentType: 'image',
+      capturedAt: spec.capturedAt,
+      capturedHasTime: spec.capturedHasTime,
+      publishedAt: spec.publishedAt,
+      publishedHasTime: spec.publishedHasTime,
+      modifiedAt: spec.modifiedAt,
+      modifiedHasTime: spec.modifiedHasTime,
+      timestampSource: spec.timestampSource,
+      confidence: spec.confidence,
+    };
+  });
+
   return {
     configured: true,
     itemsSeen: assets.length,
     assets,
     errorSummary: null,
-    nextCursor: `org:${Date.now()}`,
+    nextCursor: '',
   };
 }
 
 export async function runPermittedSourceConnector(
   sourceKey: string,
   query: string,
-  limit: number = 10
+  limit: number = 10,
+  cursor?: string
 ): Promise<ConnectorSyncOutput> {
   try {
     switch (sourceKey) {
       case 'wikimedia_commons':
-        return await fetchWikimediaCommons(query, limit);
+        return await fetchWikimediaCommons(query, limit, cursor);
       case 'nasa_library':
-        return await fetchNasaLibrary(query, limit);
+        return await fetchNasaLibrary(query, limit, cursor);
       case 'openverse_api':
-        return await fetchOpenverse(query, limit);
+        return await fetchOpenverse(query, limit, cursor);
       case 'unsplash_api':
-        return await fetchUnsplash(query, limit);
+        return await fetchUnsplash(query, limit, cursor);
       case 'pexels_api':
-        return await fetchPexels(query, limit);
+        return await fetchPexels(query, limit, cursor);
       case 'org_archive':
         return fetchOrgArchive();
       default:

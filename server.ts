@@ -31,12 +31,60 @@ import {
   updateTenantPolicy,
 } from './src/db/repository.ts';
 import { MAX_UPLOAD_BYTES, validateImageMagicBytes } from './src/lib/biometrics.ts';
-import { sha256Hex } from './src/lib/crypto-server.ts';
+import { assertEncryptionConfigValid, sha256Hex } from './src/lib/crypto-server.ts';
+import { logEvent } from './src/lib/logger.ts';
+import {
+  ALLOWED_CASE_STATUSES,
+  validateEmbeddingVector,
+  validatePolicyUpdates,
+  validateProbePayload,
+} from './src/lib/validation.ts';
+import { ensureDatabaseSchemaAndIndexes } from './src/db/migrate.ts';
+import { createPool } from './src/db/index.ts';
+import { rotateTenantEncryptionKeys } from './src/db/repository.ts';
+import {
+  createEntityRelationship,
+  createEvidenceItem,
+  createOrMergeEntity,
+  executeUnifiedSearch,
+  getCaseIntelligenceBundle,
+  listEntities,
+  listEntityRelationships,
+  listEvidenceItems,
+  listInvestigationAlerts,
+  listSearchHistory,
+  listTenantUsers,
+  purgeEvidenceItem,
+  resolveInvestigationAlert,
+  saveSearchHistoryItem,
+  updateTenantUserRole,
+} from './src/db/intelligence-repository.ts';
 import { runPermittedSourceConnector } from './src/server/connectors.ts';
 
 const PORT = 3000;
+const publicPreviewRateMap = new Map<string, number[]>();
+
+function isPublicRateLimited(ip: string, maxPerMin = 20): boolean {
+  const now = Date.now();
+  const recent = (publicPreviewRateMap.get(ip) || []).filter((t) => t > now - 60_000);
+  if (recent.length >= maxPerMin) return true;
+  recent.push(now);
+  publicPreviewRateMap.set(ip, recent);
+  return false;
+}
 
 async function startServer() {
+  assertEncryptionConfigValid();
+  if (process.env.SQL_HOST && process.env.SQL_DB_NAME) {
+    try {
+      await ensureDatabaseSchemaAndIndexes();
+    } catch (err) {
+      logEvent('warn', 'startup_db_migration_skipped', {
+        reason: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   const app = express();
 
   app.use(
@@ -63,29 +111,46 @@ async function startServer() {
     limits: { fileSize: MAX_UPLOAD_BYTES },
   });
 
-  // Health probe (no biometric or sensitive details)
-  app.get('/api/health', (_req, res) => {
+  // Health probe (checks PostgreSQL connectivity without exposing sensitive details)
+  app.get('/api/health', async (_req, res) => {
+    let dbStatus = 'unconfigured';
+    if (process.env.SQL_HOST && process.env.SQL_DB_NAME) {
+      try {
+        await createPool().query('SELECT 1');
+        dbStatus = 'connected';
+      } catch {
+        dbStatus = 'disconnected';
+      }
+    }
     res.json({
-      status: 'ok',
+      status: dbStatus === 'disconnected' ? 'degraded' : 'ok',
       service: 'vigilance-core-api',
+      database: dbStatus,
       modelsAvailable: fs.existsSync(localModelsDir),
       timestamp: new Date().toISOString(),
     });
   });
 
   // Public non-biometric discovery preview for Wikimedia Commons & NASA Official APIs
-  // (Strictly never touches tenant PostgreSQL tables or biometric embeddings)
+  // (Rate-limited; strictly never touches tenant PostgreSQL tables or biometric embeddings)
   app.post('/api/public/discovery/preview', async (req, res) => {
     try {
+      const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+      if (isPublicRateLimited(clientIp, 20)) {
+        return res.status(429).json({ error: 'Rate limit exceeded for public discovery preview.' });
+      }
       const sourceKey = String(req.body?.sourceKey || '');
       const query = String(req.body?.query || '').slice(0, 100);
+      const cursor = req.body?.cursor ? String(req.body.cursor).slice(0, 64) : undefined;
       if (!['wikimedia_commons', 'nasa_library', 'openverse_api', 'unsplash_api', 'pexels_api', 'org_archive'].includes(sourceKey)) {
         return res.status(400).json({ error: 'Unsupported public discovery connector.' });
       }
-      const result = await runPermittedSourceConnector(sourceKey, query, 8);
+      const result = await runPermittedSourceConnector(sourceKey, query, 8, cursor);
       return res.json(result);
     } catch (error) {
-      console.error('Public discovery preview error:', error);
+      logEvent('error', 'public_discovery_preview_error', {
+        error: error instanceof Error ? error.message : String(error),
+      });
       return res.status(500).json({ error: 'Discovery preview request failed.' });
     }
   });
@@ -100,17 +165,36 @@ async function startServer() {
     try {
       const user = req.dbUser!;
       await ensureTenantDefaults(user);
-      const [policy, models, caseList, personList, matchList, connectorList, assetList, jobList] =
-        await Promise.all([
-          getTenantPolicy(user.tenantId),
-          listModelVersions(),
-          listCases(user.tenantId),
-          listPersonsWithAuthorizations(user.tenantId),
-          listMatchesWithReviews(user.tenantId),
-          listSourceConnectors(user.tenantId),
-          listIndexedAssets(user.tenantId),
-          listIndexJobs(user.tenantId),
-        ]);
+      const canReadBiometrics = user.role !== 'auditor';
+      const [
+        policy,
+        models,
+        caseList,
+        personList,
+        matchList,
+        connectorList,
+        assetList,
+        jobList,
+        entityList,
+        relationshipList,
+        evidenceList,
+        alertList,
+        recentSearches,
+      ] = await Promise.all([
+        getTenantPolicy(user.tenantId),
+        listModelVersions(),
+        listCases(user.tenantId),
+        canReadBiometrics ? listPersonsWithAuthorizations(user.tenantId) : Promise.resolve([]),
+        canReadBiometrics ? listMatchesWithReviews(user.tenantId) : Promise.resolve([]),
+        listSourceConnectors(user.tenantId),
+        listIndexedAssets(user.tenantId),
+        listIndexJobs(user.tenantId),
+        listEntities(user.tenantId),
+        listEntityRelationships(user.tenantId),
+        listEvidenceItems(user.tenantId),
+        listInvestigationAlerts(user.tenantId),
+        listSearchHistory(user.tenantId, user.id),
+      ]);
 
       const canReadAudit = ['platform_owner', 'org_admin', 'auditor'].includes(user.role);
       const auditList = canReadAudit ? await listAuditEvents(user.tenantId) : [];
@@ -125,6 +209,11 @@ async function startServer() {
         sources: connectorList,
         assets: assetList,
         jobs: jobList,
+        entities: entityList,
+        relationships: relationshipList,
+        evidence: evidenceList,
+        alerts: alertList,
+        searchHistory: recentSearches,
         auditEvents: auditList,
       });
     } catch (error) {
@@ -167,8 +256,12 @@ async function startServer() {
       try {
         const caseId = Number(req.params.id);
         if (!Number.isInteger(caseId)) return res.status(400).json({ error: 'Invalid case ID.' });
+        const status = req.body?.status;
+        if (status !== undefined && !ALLOWED_CASE_STATUSES.includes(status)) {
+          return res.status(400).json({ error: 'Invalid case status.' });
+        }
         const updated = await updateCase(req.dbUser!, caseId, {
-          status: req.body?.status,
+          status,
           notes: req.body?.notes,
         });
         if (!updated) return res.status(404).json({ error: 'Case not found.' });
@@ -217,17 +310,8 @@ async function startServer() {
       try {
         const caseId = Number(req.params.id);
         if (!Number.isInteger(caseId)) return res.status(400).json({ error: 'Invalid case ID.' });
-        const body = req.body || {};
-        const created = await createProbeAndDetect(req.dbUser!, caseId, {
-          fileRef: String(body.fileRef || 'ephemeral-session-probe'),
-          mimeType: String(body.mimeType || 'image/jpeg'),
-          fileSize: Number(body.fileSize || 0),
-          sha256Checksum: String(body.sha256Checksum || sha256Hex(String(Date.now()))),
-          detectedFaces: Array.isArray(body.detectedFaces) ? body.detectedFaces : [],
-          selectedFaceIndex: Number(body.selectedFaceIndex || 0),
-          qualityState: body.qualityState || 'PENDING',
-          qualityWarnings: Array.isArray(body.qualityWarnings) ? body.qualityWarnings : [],
-        });
+        const validated = validateProbePayload((req.body || {}) as Record<string, unknown>);
+        const created = await createProbeAndDetect(req.dbUser!, caseId, validated);
         return res.status(201).json(created);
       } catch (error) {
         return res.status(400).json({ error: error instanceof Error ? error.message : 'Probe intake failed.' });
@@ -244,11 +328,9 @@ async function startServer() {
         const probeId = Number(req.params.id);
         if (!Number.isInteger(probeId)) return res.status(400).json({ error: 'Invalid probe ID.' });
         const { embedding, qualityState, qualityWarnings, purposeConfirmed } = req.body || {};
-        if (!Array.isArray(embedding) || embedding.length !== 128) {
-          return res.status(400).json({ error: 'Valid 128-dimensional facial embedding is required.' });
-        }
+        const validatedVec = validateEmbeddingVector(embedding, 128);
         const matchResp = await runAuthorizedGalleryMatch(req.dbUser!, probeId, {
-          embedding,
+          embedding: validatedVec,
           qualityState: qualityState || 'ACCEPTABLE',
           qualityWarnings: Array.isArray(qualityWarnings) ? qualityWarnings : [],
           purposeConfirmed: Boolean(purposeConfirmed),
@@ -335,11 +417,9 @@ async function startServer() {
         const personId = Number(req.params.id);
         if (!Number.isInteger(personId)) return res.status(400).json({ error: 'Invalid person ID.' });
         const { embedding, qualityScore, retainRawImage, imageRef } = req.body || {};
-        if (!Array.isArray(embedding) || embedding.length !== 128) {
-          return res.status(400).json({ error: 'Valid 128-dimensional embedding vector is required.' });
-        }
+        const validatedVec = validateEmbeddingVector(embedding, 128);
         const created = await enrollPersonFace(req.dbUser!, personId, {
-          embedding,
+          embedding: validatedVec,
           qualityScore: Number(qualityScore || 0.85),
           retainRawImage: Boolean(retainRawImage),
           imageRef: imageRef ? String(imageRef) : null,
@@ -451,7 +531,8 @@ async function startServer() {
     requireRoles(['platform_owner', 'org_admin']),
     async (req: AuthRequest, res) => {
       try {
-        const updated = await updateTenantPolicy(req.dbUser!, req.body || {});
+        const validated = validatePolicyUpdates((req.body || {}) as Record<string, unknown>);
+        const updated = await updateTenantPolicy(req.dbUser!, validated);
         return res.json(updated);
       } catch (error) {
         return res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to update settings.' });
@@ -471,6 +552,207 @@ async function startServer() {
       }
     }
   );
+
+  // Admin: Tenant User & Encryption Key Rotation
+  v1.get(
+    '/admin/users',
+    requireRoles(['platform_owner', 'org_admin']),
+    async (req: AuthRequest, res) => {
+      try {
+        const rows = await listTenantUsers(req.dbUser!.tenantId);
+        return res.json(rows);
+      } catch {
+        return res.status(500).json({ error: 'Failed to load tenant users.' });
+      }
+    }
+  );
+
+  v1.patch(
+    '/admin/users/:id',
+    requireRoles(['platform_owner', 'org_admin']),
+    async (req: AuthRequest, res) => {
+      try {
+        const userId = Number(req.params.id);
+        if (!Number.isInteger(userId)) return res.status(400).json({ error: 'Invalid user ID.' });
+        const updated = await updateTenantUserRole(req.dbUser!, userId, {
+          role: req.body?.role,
+          status: req.body?.status,
+        });
+        if (!updated) return res.status(404).json({ error: 'User not found.' });
+        return res.json(updated);
+      } catch (error) {
+        return res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to update user.' });
+      }
+    }
+  );
+
+  v1.post(
+    '/admin/keys/rotate',
+    requireRoles(['platform_owner', 'org_admin']),
+    async (req: AuthRequest, res) => {
+      try {
+        const result = await rotateTenantEncryptionKeys(req.dbUser!);
+        return res.json(result);
+      } catch (error) {
+        return res.status(400).json({ error: error instanceof Error ? error.message : 'Key rotation failed.' });
+      }
+    }
+  );
+
+  // Evidence Management
+  v1.get('/evidence', async (req: AuthRequest, res) => {
+    try {
+      const caseId = req.query.caseId ? Number(req.query.caseId) : undefined;
+      const rows = await listEvidenceItems(req.dbUser!.tenantId, caseId);
+      return res.json(rows);
+    } catch {
+      return res.status(500).json({ error: 'Failed to load evidence items.' });
+    }
+  });
+
+  v1.post(
+    '/evidence',
+    requireRoles(['platform_owner', 'org_admin', 'operator']),
+    async (req: AuthRequest, res) => {
+      try {
+        const created = await createEvidenceItem(req.dbUser!, req.body || {});
+        return res.status(201).json(created);
+      } catch (error) {
+        return res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to record evidence.' });
+      }
+    }
+  );
+
+  v1.post(
+    '/evidence/:id/purge',
+    requireRoles(['platform_owner', 'org_admin']),
+    async (req: AuthRequest, res) => {
+      try {
+        const evidenceId = Number(req.params.id);
+        if (!Number.isInteger(evidenceId)) return res.status(400).json({ error: 'Invalid evidence ID.' });
+        const purged = await purgeEvidenceItem(req.dbUser!, evidenceId, String(req.body?.reason || ''));
+        if (!purged) return res.status(404).json({ error: 'Evidence item not found.' });
+        return res.json(purged);
+      } catch (error) {
+        return res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to purge evidence.' });
+      }
+    }
+  );
+
+  // Intelligence Correlation Engine (Entities & Relationships)
+  v1.get('/entities', async (req: AuthRequest, res) => {
+    try {
+      return res.json(await listEntities(req.dbUser!.tenantId));
+    } catch {
+      return res.status(500).json({ error: 'Failed to load entities.' });
+    }
+  });
+
+  v1.post(
+    '/entities',
+    requireRoles(['platform_owner', 'org_admin', 'operator']),
+    async (req: AuthRequest, res) => {
+      try {
+        const result = await createOrMergeEntity(req.dbUser!, req.body || {});
+        return res.status(201).json(result);
+      } catch (error) {
+        return res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to save entity.' });
+      }
+    }
+  );
+
+  v1.get('/relationships', async (req: AuthRequest, res) => {
+    try {
+      return res.json(await listEntityRelationships(req.dbUser!.tenantId));
+    } catch {
+      return res.status(500).json({ error: 'Failed to load entity relationships.' });
+    }
+  });
+
+  v1.post(
+    '/relationships',
+    requireRoles(['platform_owner', 'org_admin', 'operator']),
+    async (req: AuthRequest, res) => {
+      try {
+        const result = await createEntityRelationship(req.dbUser!, req.body || {});
+        return res.status(201).json(result);
+      } catch (error) {
+        return res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to create relationship.' });
+      }
+    }
+  );
+
+  // Unified Global Search & Saved Search History
+  v1.post('/search', async (req: AuthRequest, res) => {
+    try {
+      const result = await executeUnifiedSearch(req.dbUser!, {
+        query: String(req.body?.query || ''),
+        scope: req.body?.scope,
+        caseId: req.body?.caseId ? Number(req.body.caseId) : undefined,
+        language: req.body?.language ? String(req.body.language) : undefined,
+      });
+      return res.json(result);
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : 'Unified search failed.' });
+    }
+  });
+
+  v1.get('/search/history', async (req: AuthRequest, res) => {
+    try {
+      return res.json(await listSearchHistory(req.dbUser!.tenantId, req.dbUser!.id));
+    } catch {
+      return res.status(500).json({ error: 'Failed to load search history.' });
+    }
+  });
+
+  v1.post('/search/history/:id/save', async (req: AuthRequest, res) => {
+    try {
+      const searchId = Number(req.params.id);
+      if (!Number.isInteger(searchId)) return res.status(400).json({ error: 'Invalid search ID.' });
+      const saved = await saveSearchHistoryItem(req.dbUser!, searchId, String(req.body?.savedName || ''));
+      if (!saved) return res.status(404).json({ error: 'Search history item not found.' });
+      return res.json(saved);
+    } catch {
+      return res.status(400).json({ error: 'Failed to save search.' });
+    }
+  });
+
+  // Investigation Alerts & Case Report Bundle
+  v1.get('/alerts', async (req: AuthRequest, res) => {
+    try {
+      return res.json(await listInvestigationAlerts(req.dbUser!.tenantId));
+    } catch {
+      return res.status(500).json({ error: 'Failed to load investigation alerts.' });
+    }
+  });
+
+  v1.post(
+    '/alerts/:id/resolve',
+    requireRoles(['platform_owner', 'org_admin', 'operator', 'reviewer']),
+    async (req: AuthRequest, res) => {
+      try {
+        const alertId = Number(req.params.id);
+        if (!Number.isInteger(alertId)) return res.status(400).json({ error: 'Invalid alert ID.' });
+        const resolved = await resolveInvestigationAlert(req.dbUser!, alertId);
+        if (!resolved) return res.status(404).json({ error: 'Alert not found.' });
+        return res.json(resolved);
+      } catch {
+        return res.status(400).json({ error: 'Failed to resolve alert.' });
+      }
+    }
+  );
+
+  v1.get('/cases/:id/report', async (req: AuthRequest, res) => {
+    try {
+      const caseId = Number(req.params.id);
+      if (!Number.isInteger(caseId)) return res.status(400).json({ error: 'Invalid case ID.' });
+      const bundle = await getCaseIntelligenceBundle(req.dbUser!.tenantId, caseId);
+      if (!bundle) return res.status(404).json({ error: 'Case not found.' });
+      return res.json(bundle);
+    } catch {
+      return res.status(500).json({ error: 'Failed to build case intelligence report.' });
+    }
+  });
 
   app.use('/api/v1', v1);
 

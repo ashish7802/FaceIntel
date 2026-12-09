@@ -27,6 +27,7 @@ import {
   computeAuditEventHash,
   decryptEmbeddingVector,
   encryptEmbeddingVector,
+  rotateEmbeddingEnvelope,
   sha256Hex,
 } from '../lib/crypto-server.ts';
 import { findDuplicateAsset } from '../lib/dedup.ts';
@@ -48,46 +49,51 @@ export async function appendAuditEvent(params: {
   metadata?: Record<string, unknown>;
 }) {
   try {
-    const latest = await db
-      .select({ eventHash: auditEvents.eventHash })
-      .from(auditEvents)
-      .where(eq(auditEvents.tenantId, params.tenantId))
-      .orderBy(desc(auditEvents.id))
-      .limit(1);
+    return await db.transaction(async (tx) => {
+      // Serialize audit chain writes per tenant to prevent prevHash forks under concurrency
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(${params.tenantId})`);
 
-    const prevHash = latest.length > 0 ? latest[0].eventHash : 'GENESIS';
-    const timestamp = new Date();
-    const metadata = params.metadata || {};
-    const eventHash = computeAuditEventHash({
-      prevHash,
-      tenantId: params.tenantId,
-      actorEmail: params.actorEmail,
-      action: params.action,
-      resourceType: params.resourceType,
-      resourceId: params.resourceId,
-      timestampIso: timestamp.toISOString(),
-      metadata,
-    });
+      const latest = await tx
+        .select({ eventHash: auditEvents.eventHash })
+        .from(auditEvents)
+        .where(eq(auditEvents.tenantId, params.tenantId))
+        .orderBy(desc(auditEvents.id))
+        .limit(1);
 
-    const inserted = await db
-      .insert(auditEvents)
-      .values({
+      const prevHash = latest.length > 0 ? latest[0].eventHash : 'GENESIS';
+      const timestamp = new Date();
+      const metadata = params.metadata || {};
+      const eventHash = computeAuditEventHash({
+        prevHash,
         tenantId: params.tenantId,
-        actorId: params.actorId ?? null,
         actorEmail: params.actorEmail,
-        actorRole: params.actorRole,
         action: params.action,
         resourceType: params.resourceType,
         resourceId: params.resourceId,
-        policyVersion: params.policyVersion || 'tenant-policy-v1.1',
+        timestampIso: timestamp.toISOString(),
         metadata,
-        prevHash,
-        eventHash,
-        timestamp,
-      })
-      .returning();
+      });
 
-    return inserted[0];
+      const inserted = await tx
+        .insert(auditEvents)
+        .values({
+          tenantId: params.tenantId,
+          actorId: params.actorId ?? null,
+          actorEmail: params.actorEmail,
+          actorRole: params.actorRole,
+          action: params.action,
+          resourceType: params.resourceType,
+          resourceId: params.resourceId,
+          policyVersion: params.policyVersion || 'tenant-policy-v1.1',
+          metadata,
+          prevHash,
+          eventHash,
+          timestamp,
+        })
+        .returning();
+
+      return inserted[0];
+    });
   } catch (error) {
     console.error('Audit append failed:', error);
     throw new Error('Failed to record immutable audit event.', { cause: error });
@@ -788,12 +794,25 @@ export async function runAuthorizedGalleryMatch(
     const reviewThreshold = policy?.reviewThreshold ?? 0.58;
     const thresholdVersion = policy?.thresholdVersion ?? 'tv-2026.1';
 
-    // Query strictly tenant-scoped, active enrollments with active non-revoked authorizations
+    // Execute genuine pgvector cosine similarity query strictly within tenant, model, and active consent boundaries
+    const vectorLiteral = `[${input.embedding.map((n) => Number(n).toFixed(6)).join(',')}]`;
+    const now = new Date();
     const activeRows = await db
       .select({
-        enrollment: enrollments,
-        person: persons,
-        authorization: authorizations,
+        enrollmentId: enrollments.id,
+        enrollmentTenantId: enrollments.tenantId,
+        enrollmentStatus: enrollments.status,
+        enrollmentModelId: enrollments.modelId,
+        retainRawImage: enrollments.retainRawImage,
+        imageRef: enrollments.imageRef,
+        personId: persons.id,
+        personStatus: persons.status,
+        displayName: persons.displayName,
+        externalRef: persons.externalRef,
+        authorizationRevokedAt: authorizations.revokedAt,
+        authorizationExpiresAt: authorizations.expiresAt,
+        authorizationPurpose: authorizations.purpose,
+        cosineSimilarity: sql<number>`1 - (${enrollments.embeddingVec} <=> ${vectorLiteral}::vector)`,
       })
       .from(enrollments)
       .innerJoin(persons, eq(enrollments.personId, persons.id))
@@ -802,12 +821,17 @@ export async function runAuthorizedGalleryMatch(
         and(
           eq(enrollments.tenantId, user.tenantId),
           eq(enrollments.status, 'active'),
+          eq(enrollments.modelId, model.id),
           eq(persons.status, 'active'),
-          isNull(authorizations.revokedAt)
+          isNull(authorizations.revokedAt),
+          gt(authorizations.expiresAt, now),
+          sql`${enrollments.embeddingVec} IS NOT NULL`
         )
-      );
+      )
+      .orderBy(sql`${enrollments.embeddingVec} <=> ${vectorLiteral}::vector ASC`)
+      .limit(25);
 
-    const nowIso = new Date().toISOString();
+    const nowIso = now.toISOString();
     const scoredCandidates: Array<{
       enrollmentId: number;
       personId: number;
@@ -822,28 +846,24 @@ export async function runAuthorizedGalleryMatch(
 
     for (const row of activeRows) {
       const eligibility = isEnrollmentEligibleForMatching({
-        enrollmentTenantId: row.enrollment.tenantId,
+        enrollmentTenantId: row.enrollmentTenantId,
         requestTenantId: user.tenantId,
-        enrollmentStatus: row.enrollment.status,
-        personStatus: row.person.status,
-        authorizationRevokedAt: row.authorization.revokedAt
-          ? row.authorization.revokedAt.toISOString()
+        enrollmentStatus: row.enrollmentStatus,
+        personStatus: row.personStatus,
+        authorizationRevokedAt: row.authorizationRevokedAt
+          ? row.authorizationRevokedAt.toISOString()
           : null,
-        authorizationExpiresAt: row.authorization.expiresAt.toISOString(),
-        authorizationPurpose: row.authorization.purpose,
+        authorizationExpiresAt: row.authorizationExpiresAt.toISOString(),
+        authorizationPurpose: row.authorizationPurpose,
         casePurpose: caseRow.purpose,
-        enrollmentModelId: row.enrollment.modelId,
+        enrollmentModelId: row.enrollmentModelId,
         probeModelId: model.id,
         nowIso,
       });
 
       if (!eligibility.eligible) continue;
 
-      const enrolledVec =
-        (row.enrollment.embeddingVec as number[] | null) ||
-        decryptEmbeddingVector(row.enrollment.embeddingEncrypted);
-
-      const sim = computeCosineSimilarity(input.embedding, enrolledVec);
+      const sim = Math.max(-1, Math.min(1, Number(Number(row.cosineSimilarity).toFixed(4))));
       const band = calibrateMatchDecision({
         similarityScore: sim,
         reviewThreshold,
@@ -851,15 +871,15 @@ export async function runAuthorizedGalleryMatch(
       });
 
       scoredCandidates.push({
-        enrollmentId: row.enrollment.id,
-        personId: row.person.id,
-        displayLabel: row.person.displayName,
-        externalRef: row.person.externalRef,
+        enrollmentId: row.enrollmentId,
+        personId: row.personId,
+        displayLabel: row.displayName,
+        externalRef: row.externalRef,
         score: sim,
         decisionBand: band,
-        purposeScope: row.authorization.purpose,
-        authorizationExpiresAt: row.authorization.expiresAt.toISOString(),
-        imageRef: row.enrollment.retainRawImage ? row.enrollment.imageRef : null,
+        purposeScope: row.authorizationPurpose,
+        authorizationExpiresAt: row.authorizationExpiresAt.toISOString(),
+        imageRef: row.retainRawImage ? row.imageRef : null,
       });
     }
 
@@ -1165,7 +1185,12 @@ export async function syncSourceConnector(
     }
 
     const startedAt = new Date();
-    const syncOut = await runPermittedSourceConnector(connector.sourceKey, query, 10);
+    const syncOut = await runPermittedSourceConnector(
+      connector.sourceKey,
+      query,
+      10,
+      connector.syncCursor || undefined
+    );
 
     const existingAssets = await db
       .select({
@@ -1221,6 +1246,10 @@ export async function syncSourceConnector(
           mimeType: raw.mimeType,
           width: raw.width,
           height: raw.height,
+          language: raw.language || 'und',
+          country: raw.country || null,
+          contentType: raw.contentType || 'image',
+          similarityGroupId: raw.dhash ? `dhash:${raw.dhash.slice(0, 8)}` : null,
         })
         .returning();
 
@@ -1283,7 +1312,7 @@ export async function syncSourceConnector(
       .update(sourceConnectors)
       .set({
         lastSyncAt: new Date(),
-        syncCursor: syncOut.nextCursor || connector.syncCursor,
+        syncCursor: syncOut.nextCursor,
         indexedCount: totalForSource,
         healthStatus: !syncOut.configured
           ? 'unconfigured'
@@ -1456,4 +1485,41 @@ export async function listModelVersions() {
     console.error('listModelVersions failed:', error);
     throw new Error('Failed to load model version registry.', { cause: error });
   }
+}
+
+export async function rotateTenantEncryptionKeys(user: DbUserContext) {
+  const rows = await db
+    .select({
+      id: enrollments.id,
+      embeddingEncrypted: enrollments.embeddingEncrypted,
+    })
+    .from(enrollments)
+    .where(and(eq(enrollments.tenantId, user.tenantId), eq(enrollments.status, 'active')));
+
+  let rotatedCount = 0;
+  let activeKeyId = 'k1';
+  for (const row of rows) {
+    const res = rotateEmbeddingEnvelope(row.embeddingEncrypted);
+    activeKeyId = res.keyId;
+    if (res.rotated) {
+      await db
+        .update(enrollments)
+        .set({ embeddingEncrypted: res.envelope })
+        .where(eq(enrollments.id, row.id));
+      rotatedCount++;
+    }
+  }
+
+  await appendAuditEvent({
+    tenantId: user.tenantId,
+    actorId: user.id,
+    actorEmail: user.email,
+    actorRole: user.role,
+    action: 'ENCRYPTION_KEYS_ROTATED',
+    resourceType: 'tenant_keyring',
+    resourceId: String(user.tenantId),
+    metadata: { activeKeyId, inspectedCount: rows.length, rotatedCount },
+  });
+
+  return { activeKeyId, inspectedCount: rows.length, rotatedCount };
 }

@@ -37,8 +37,8 @@ export const users = pgTable('users', {
     .notNull(),
   email: text('email').notNull(),
   displayName: text('display_name').notNull().default('Operator'),
-  role: text('role').notNull().default('org_admin'), // platform_owner | org_admin | operator | reviewer | auditor
-  mfaState: text('mfa_state').notNull().default('verified_sso'),
+  role: text('role').notNull().default('operator'), // platform_owner | org_admin | operator | reviewer | auditor
+  mfaState: text('mfa_state').notNull().default('sso_no_mfa'),
   status: text('status').notNull().default('active'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
@@ -131,12 +131,16 @@ export const cases = pgTable(
     ownerId: integer('owner_id')
       .references(() => users.id)
       .notNull(),
+    assignedInvestigatorId: integer('assigned_investigator_id').references(() => users.id),
     caseCode: text('case_code').notNull(),
     title: text('title').notNull(),
     purpose: text('purpose').notNull(),
+    priority: text('priority').notNull().default('medium'), // low | medium | high | critical
     status: text('status').notNull().default('open'), // open | in_review | closed | archived
     notes: text('notes').notNull().default(''),
     retentionExpiresAt: timestamp('retention_expires_at', { withTimezone: true }).notNull(),
+    closedAt: timestamp('closed_at', { withTimezone: true }),
+    archivedAt: timestamp('archived_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },
@@ -286,6 +290,10 @@ export const imageAssets = pgTable(
     mimeType: text('mime_type').notNull().default('image/jpeg'),
     width: integer('width'),
     height: integer('height'),
+    language: text('language').notNull().default('und'),
+    country: text('country'),
+    contentType: text('content_type').notNull().default('image'),
+    similarityGroupId: text('similarity_group_id'),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [index('image_assets_tenant_checksum_idx').on(table.tenantId, table.checksum)]
@@ -364,3 +372,121 @@ export const imageAssetsRelations = relations(imageAssets, ({ one, many }) => ({
   timestamps: one(imageTimestamps, { fields: [imageAssets.id], references: [imageTimestamps.assetId] }),
   provenance: many(provenanceEvents),
 }));
+
+// ============================================================================
+// Rose-Level Intelligence Platform Extensions (Cases, Evidence, Entities, Search, Alerts)
+// ============================================================================
+
+export const evidenceItems = pgTable(
+  'evidence_items',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .references(() => tenants.id)
+      .notNull(),
+    caseId: integer('case_id')
+      .references(() => cases.id)
+      .notNull(),
+    uploadedBy: integer('uploaded_by')
+      .references(() => users.id)
+      .notNull(),
+    title: text('title').notNull(),
+    evidenceType: text('evidence_type').notNull().default('document'), // image | document | record | url | probe
+    fileRef: text('file_ref').notNull(),
+    mimeType: text('mime_type').notNull().default('application/octet-stream'),
+    fileSize: integer('file_size').notNull().default(0),
+    sha256Checksum: text('sha256_checksum').notNull(),
+    version: integer('version').notNull().default(1),
+    status: text('status').notNull().default('active'), // active | superseded | purged
+    sourceUrl: text('source_url'),
+    metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
+    retentionExpiresAt: timestamp('retention_expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('evidence_items_case_idx').on(table.tenantId, table.caseId)]
+);
+
+export const entities = pgTable(
+  'entities',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .references(() => tenants.id)
+      .notNull(),
+    entityType: text('entity_type').notNull(), // organization | person | website | domain | public_record | document | image | location | event
+    name: text('name').notNull(),
+    canonicalKey: text('canonical_key').notNull(),
+    attributes: jsonb('attributes').$type<Record<string, unknown>>().notNull().default({}),
+    sourceReference: text('source_reference').notNull(),
+    confidence: text('confidence').notNull().default('source_reported'), // verified | source_reported | analytical_hypothesis
+    createdBy: integer('created_by').references(() => users.id),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('entities_tenant_type_idx').on(table.tenantId, table.entityType)]
+);
+
+export const entityRelationships = pgTable(
+  'entity_relationships',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .references(() => tenants.id)
+      .notNull(),
+    fromEntityId: integer('from_entity_id')
+      .references(() => entities.id)
+      .notNull(),
+    toEntityId: integer('to_entity_id')
+      .references(() => entities.id)
+      .notNull(),
+    relationType: text('relation_type').notNull(), // published_by | owned_by | associated_with | mentioned_in | located_at | published_on | referenced_by | connected_to_case
+    caseId: integer('case_id').references(() => cases.id),
+    evidenceId: integer('evidence_id').references(() => evidenceItems.id),
+    sourceReference: text('source_reference').notNull(),
+    confidence: text('confidence').notNull().default('source_reported'),
+    notes: text('notes').notNull().default(''),
+    createdBy: integer('created_by').references(() => users.id),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('entity_rels_tenant_idx').on(table.tenantId, table.fromEntityId, table.toEntityId)]
+);
+
+export const searchHistory = pgTable(
+  'search_history',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .references(() => tenants.id)
+      .notNull(),
+    userId: integer('user_id')
+      .references(() => users.id)
+      .notNull(),
+    queryText: text('query_text').notNull().default(''),
+    filters: jsonb('filters').$type<Record<string, unknown>>().notNull().default({}),
+    resultCount: integer('result_count').notNull().default(0),
+    isSaved: boolean('is_saved').notNull().default(false),
+    savedName: text('saved_name'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('search_history_tenant_user_idx').on(table.tenantId, table.userId)]
+);
+
+export const investigationAlerts = pgTable(
+  'investigation_alerts',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .references(() => tenants.id)
+      .notNull(),
+    caseId: integer('case_id').references(() => cases.id),
+    severity: text('severity').notNull().default('info'), // info | warning | high | critical
+    alertType: text('alert_type').notNull(),
+    title: text('title').notNull(),
+    description: text('description').notNull(),
+    isResolved: boolean('is_resolved').notNull().default(false),
+    resolvedBy: integer('resolved_by').references(() => users.id),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('investigation_alerts_tenant_idx').on(table.tenantId, table.isResolved)]
+);
