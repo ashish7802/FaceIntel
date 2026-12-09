@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowUpRight,
   FolderOpen,
@@ -7,17 +7,59 @@ import {
   ShieldAlert,
   ScanFace,
   Search,
+  Activity,
+  Bell,
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { formatTimestampHonest } from '../lib/datetime';
+import type { UnifiedSearchResult } from '../lib/types';
 
 export const DashboardView: React.FC = () => {
-  const { cases, matches, persons, sources, assets, jobs, policy, setActiveScreen } = useWorkspace();
+  const {
+    cases,
+    matches,
+    persons,
+    sources,
+    assets,
+    jobs,
+    entities,
+    evidence,
+    alerts,
+    searchHistory,
+    policy,
+    setActiveScreen,
+    runUnifiedSearchAction,
+    resolveAlertAction,
+  } = useWorkspace();
+
+  const [globalQuery, setGlobalQuery] = useState('');
+  const [searchOut, setSearchOut] = useState<UnifiedSearchResult | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [health, setHealth] = useState<{ status: string; database?: string; modelsAvailable?: boolean } | null>(null);
+
+  useEffect(() => {
+    void fetch('/api/health')
+      .then((r) => r.json())
+      .then((d) => setHealth(d))
+      .catch(() => setHealth({ status: 'degraded' }));
+  }, []);
+
+  const handleGlobalSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSearching(true);
+    try {
+      const res = await runUnifiedSearchAction(globalQuery, 'all');
+      setSearchOut(res);
+    } finally {
+      setSearching(false);
+    }
+  };
 
   const openCases = cases.filter((c) => c.status === 'open' || c.status === 'in_review');
   const pendingReviews = matches.filter((m) => m.status === 'review_required');
   const activeEnrollments = persons.filter((p) => p.status === 'active' && p.enrollment?.status === 'active');
   const enabledSources = sources.filter((s) => s.permissionsStatus === 'enabled');
+  const openAlerts = alerts.filter((a) => !a.isResolved);
 
   return (
     <div className="space-y-8">
@@ -52,6 +94,73 @@ export const DashboardView: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* Global Unified Intelligence Search + System Health */}
+      <section className="bg-[#0E1525] border border-slate-800/80 rounded-xl p-4 space-y-3">
+        <form onSubmit={(e) => void handleGlobalSearch(e)} className="flex flex-col sm:flex-row gap-3">
+          <div className="relative flex-1">
+            <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
+            <input
+              type="text"
+              value={globalQuery}
+              onChange={(e) => setGlobalQuery(e.target.value)}
+              placeholder="Global intelligence search across cases, entities, evidence, and indexed public assets..."
+              className="w-full pl-9 pr-3 py-2 rounded-lg bg-[#070B14] border border-slate-700 text-sm text-slate-100 placeholder:text-slate-500"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={searching}
+            className="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 text-xs font-semibold whitespace-nowrap"
+          >
+            {searching ? 'Searching...' : 'Global Search'}
+          </button>
+          <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#070B14] border border-slate-800 text-xs text-slate-300 whitespace-nowrap">
+            <Activity className={`w-3.5 h-3.5 ${health?.status === 'ok' ? 'text-emerald-400' : 'text-amber-400'}`} />
+            <span>
+              API: {health?.status || 'checking'} · Models: {health?.modelsAvailable ? 'ready' : 'unavailable'}
+            </span>
+          </div>
+        </form>
+
+        {searchOut && (
+          <div className="p-3.5 rounded-lg bg-[#070B14] border border-slate-800 text-xs space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-slate-100">
+                Unified Results for &ldquo;{searchOut.query || '*'}&rdquo;: {searchOut.totalCount} match(es)
+              </span>
+              <span className="font-mono text-slate-400">
+                Cases {searchOut.cases.length} · Assets {searchOut.assets.length} · Entities {searchOut.entities.length} · Evidence {searchOut.evidence.length}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-400">{searchOut.completenessNote}</p>
+          </div>
+        )}
+
+        {(openAlerts.length > 0 || searchHistory.length > 0) && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1 text-xs">
+            <div className="p-3 rounded-lg bg-[#070B14] border border-slate-800 flex items-center justify-between">
+              <span className="flex items-center gap-2 text-slate-300">
+                <Bell className="w-3.5 h-3.5 text-amber-400" />
+                <span>Open Investigation Alerts: <strong className="font-mono text-amber-300">{openAlerts.length}</strong></span>
+              </span>
+              {openAlerts[0] && (
+                <button
+                  type="button"
+                  onClick={() => void resolveAlertAction(openAlerts[0].id)}
+                  className="text-sky-400 hover:underline"
+                >
+                  Resolve latest
+                </button>
+              )}
+            </div>
+            <div className="p-3 rounded-lg bg-[#070B14] border border-slate-800 flex items-center justify-between text-slate-400">
+              <span>Evidence Items: <strong className="font-mono text-slate-200">{evidence.length}</strong> · Entities: <strong className="font-mono text-slate-200">{entities.length}</strong></span>
+              <span className="font-mono">Recent searches: {searchHistory.length}</span>
+            </div>
+          </div>
+        )}
+      </section>
 
       {/* KPI Metric Strip (Single-Elevation, Tabular Numerals, Zero Pills) */}
       <section aria-label="Workspace metrics" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

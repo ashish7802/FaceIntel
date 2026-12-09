@@ -13,9 +13,15 @@ import { createInitialSandboxState } from '../lib/sandboxSeed';
 import type {
   AuditEventRecord,
   CaseRecord,
+  CaseReportBundle,
+  ConfidenceLabel,
   DetectedFaceBox,
+  EntityRecord,
+  EntityRelationshipRecord,
+  EvidenceItemRecord,
   IndexedImageAsset,
   IndexJobRecord,
+  InvestigationAlertRecord,
   MatchResponseContract,
   MatchReviewItem,
   ModelVersionRecord,
@@ -24,8 +30,10 @@ import type {
   QualityState,
   ReviewDecision,
   ScreenId,
+  SearchHistoryRecord,
   SourceConnectorRecord,
   TenantPolicy,
+  UnifiedSearchResult,
   UserRole,
 } from '../lib/types';
 
@@ -63,6 +71,11 @@ interface WorkspaceContextValue {
   assets: IndexedImageAsset[];
   jobs: IndexJobRecord[];
   auditEvents: AuditEventRecord[];
+  entities: EntityRecord[];
+  relationships: EntityRelationshipRecord[];
+  evidence: EvidenceItemRecord[];
+  alerts: InvestigationAlertRecord[];
+  searchHistory: SearchHistoryRecord[];
   activeProbe: ActiveProbeSession | null;
   setActiveProbe: React.Dispatch<React.SetStateAction<ActiveProbeSession | null>>;
   lastMatchResponse: MatchResponseContract | null;
@@ -100,6 +113,39 @@ interface WorkspaceContextValue {
   syncSourceAction: (sourceId: number, query: string) => Promise<IndexJobRecord>;
   updatePolicyAction: (updates: Partial<TenantPolicy>) => Promise<void>;
   runRetentionPurgeAction: () => Promise<{ expiredEnrollmentsPurged: number; expiredProbesPurged: number }>;
+  createEntityAction: (input: {
+    entityType: string;
+    name: string;
+    sourceReference: string;
+    confidence: ConfidenceLabel;
+    attributes?: Record<string, unknown>;
+  }) => Promise<{ entity: EntityRecord; deduplicated: boolean }>;
+  createRelationshipAction: (input: {
+    fromEntityId: number;
+    toEntityId: number;
+    relationType: string;
+    caseId?: number | null;
+    evidenceId?: number | null;
+    sourceReference: string;
+    confidence: ConfidenceLabel;
+    notes?: string;
+  }) => Promise<{ relationship: EntityRelationshipRecord; conflictDetected: boolean }>;
+  createEvidenceAction: (input: {
+    caseId: number;
+    title: string;
+    evidenceType: string;
+    fileRef: string;
+    mimeType: string;
+    fileSize: number;
+    sha256Checksum: string;
+    sourceUrl?: string | null;
+    retentionDays?: number;
+  }) => Promise<EvidenceItemRecord>;
+  purgeEvidenceAction: (evidenceId: number, reason: string) => Promise<void>;
+  runUnifiedSearchAction: (query: string, scope?: 'all' | 'cases' | 'assets' | 'entities' | 'evidence') => Promise<UnifiedSearchResult>;
+  saveSearchAction: (searchId: number, savedName: string) => Promise<void>;
+  resolveAlertAction: (alertId: number) => Promise<void>;
+  fetchCaseReportAction: (caseId: number) => Promise<CaseReportBundle>;
 }
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
@@ -155,6 +201,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [assets, setAssets] = useState<IndexedImageAsset[]>([]);
   const [jobs, setJobs] = useState<IndexJobRecord[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEventRecord[]>([]);
+  const [entities, setEntities] = useState<EntityRecord[]>([]);
+  const [relationships, setRelationships] = useState<EntityRelationshipRecord[]>([]);
+  const [evidence, setEvidence] = useState<EvidenceItemRecord[]>([]);
+  const [alerts, setAlerts] = useState<InvestigationAlertRecord[]>([]);
+  const [searchHistory, setSearchHistory] = useState<SearchHistoryRecord[]>([]);
   const [activeProbe, setActiveProbe] = useState<ActiveProbeSession | null>(null);
   const [lastMatchResponse, setLastMatchResponse] = useState<MatchResponseContract | null>(null);
 
@@ -242,6 +293,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           setSources(data.sources || []);
           setAssets(data.assets || []);
           setJobs(data.jobs || []);
+          setEntities(data.entities || []);
+          setRelationships(data.relationships || []);
+          setEvidence(data.evidence || []);
+          setAlerts(data.alerts || []);
+          setSearchHistory(data.searchHistory || []);
           setAuditEvents(data.auditEvents || []);
           setMode('firebase_live');
         } catch (err) {
@@ -1111,6 +1167,305 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return { expiredEnrollmentsPurged: purgedCount, expiredProbesPurged: 0 };
   }, [apiFetch, appendSandboxAudit, mode, refreshLiveAuditLogs, user]);
 
+  const createEntityAction = useCallback(
+    async (input: {
+      entityType: string;
+      name: string;
+      sourceReference: string;
+      confidence: ConfidenceLabel;
+      attributes?: Record<string, unknown>;
+    }) => {
+      if (mode === 'firebase_live') {
+        const res = (await apiFetch('/api/v1/entities', {
+          method: 'POST',
+          body: JSON.stringify(input),
+        })) as { entity: EntityRecord; deduplicated: boolean };
+        setEntities((prev) => {
+          const filtered = prev.filter((e) => e.id !== res.entity.id);
+          return [res.entity, ...filtered];
+        });
+        void refreshLiveAuditLogs();
+        return res;
+      }
+      const nowIso = new Date().toISOString();
+      const canonical = `${input.entityType}:${input.name.trim().toLowerCase()}`;
+      const existing = entities.find((e) => e.canonicalKey === canonical);
+      if (existing) {
+        const merged = { ...existing, attributes: { ...existing.attributes, ...(input.attributes || {}) }, updatedAt: nowIso };
+        setEntities((prev) => prev.map((e) => (e.id === existing.id ? merged : e)));
+        return { entity: merged, deduplicated: true };
+      }
+      const created: EntityRecord = {
+        id: allocId(),
+        tenantId: user?.tenantId || 1,
+        entityType: input.entityType,
+        name: input.name.trim(),
+        canonicalKey: canonical,
+        attributes: input.attributes || {},
+        sourceReference: input.sourceReference.trim(),
+        confidence: input.confidence,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      setEntities((prev) => [created, ...prev]);
+      await appendSandboxAudit('ENTITY_CREATED', 'entity', String(created.id), { entityType: created.entityType });
+      return { entity: created, deduplicated: false };
+    },
+    [apiFetch, appendSandboxAudit, entities, mode, refreshLiveAuditLogs, user]
+  );
+
+  const createRelationshipAction = useCallback(
+    async (input: {
+      fromEntityId: number;
+      toEntityId: number;
+      relationType: string;
+      caseId?: number | null;
+      evidenceId?: number | null;
+      sourceReference: string;
+      confidence: ConfidenceLabel;
+      notes?: string;
+    }) => {
+      if (mode === 'firebase_live') {
+        const res = (await apiFetch('/api/v1/relationships', {
+          method: 'POST',
+          body: JSON.stringify(input),
+        })) as { relationship: EntityRelationshipRecord; conflictDetected: boolean };
+        setRelationships((prev) => [res.relationship, ...prev]);
+        if (res.conflictDetected) {
+          const refreshedAlerts = (await apiFetch('/api/v1/alerts')) as InvestigationAlertRecord[];
+          setAlerts(refreshedAlerts);
+        }
+        void refreshLiveAuditLogs();
+        return res;
+      }
+      const nowIso = new Date().toISOString();
+      const conflictDetected =
+        ['owned_by', 'located_at'].includes(input.relationType) &&
+        relationships.some(
+          (r) => r.fromEntityId === input.fromEntityId && r.relationType === input.relationType && r.toEntityId !== input.toEntityId
+        );
+      const created: EntityRelationshipRecord = {
+        id: allocId(),
+        tenantId: user?.tenantId || 1,
+        fromEntityId: input.fromEntityId,
+        toEntityId: input.toEntityId,
+        relationType: input.relationType,
+        caseId: input.caseId ?? null,
+        evidenceId: input.evidenceId ?? null,
+        sourceReference: input.sourceReference.trim(),
+        confidence: input.confidence,
+        notes: (input.notes || '').trim(),
+        createdAt: nowIso,
+      };
+      setRelationships((prev) => [created, ...prev]);
+      if (conflictDetected) {
+        setAlerts((prev) => [
+          {
+            id: allocId(),
+            tenantId: user?.tenantId || 1,
+            caseId: input.caseId ?? null,
+            severity: 'warning',
+            alertType: 'SOURCE_CONFLICT_DETECTED',
+            title: `Conflicting '${input.relationType}' claim detected`,
+            description: `New source (${input.sourceReference}) conflicts with an existing relationship record.`,
+            isResolved: false,
+            resolvedAt: null,
+            createdAt: nowIso,
+          },
+          ...prev,
+        ]);
+      }
+      await appendSandboxAudit('ENTITY_RELATIONSHIP_CREATED', 'entity_relationship', String(created.id), {
+        relationType: created.relationType,
+        conflictDetected,
+      });
+      return { relationship: created, conflictDetected };
+    },
+    [apiFetch, appendSandboxAudit, mode, refreshLiveAuditLogs, relationships, user]
+  );
+
+  const createEvidenceAction = useCallback(
+    async (input: {
+      caseId: number;
+      title: string;
+      evidenceType: string;
+      fileRef: string;
+      mimeType: string;
+      fileSize: number;
+      sha256Checksum: string;
+      sourceUrl?: string | null;
+      retentionDays?: number;
+    }) => {
+      if (mode === 'firebase_live') {
+        const created = (await apiFetch('/api/v1/evidence', {
+          method: 'POST',
+          body: JSON.stringify(input),
+        })) as EvidenceItemRecord;
+        const refreshed = (await apiFetch('/api/v1/evidence')) as EvidenceItemRecord[];
+        setEvidence(refreshed);
+        void refreshLiveAuditLogs();
+        return created;
+      }
+      const nowIso = new Date().toISOString();
+      const existingSame = evidence.filter((ev) => ev.caseId === input.caseId && ev.title === input.title.trim() && ev.status === 'active');
+      const nextVersion = existingSame.length > 0 ? Math.max(...existingSame.map((e) => e.version)) + 1 : 1;
+      const created: EvidenceItemRecord = {
+        id: allocId(),
+        tenantId: user?.tenantId || 1,
+        caseId: input.caseId,
+        uploadedBy: user?.id || 1,
+        title: input.title.trim(),
+        evidenceType: input.evidenceType,
+        fileRef: input.fileRef,
+        mimeType: input.mimeType,
+        fileSize: input.fileSize,
+        sha256Checksum: input.sha256Checksum,
+        version: nextVersion,
+        status: 'active',
+        sourceUrl: input.sourceUrl || null,
+        metadata: {},
+        retentionExpiresAt: new Date(Date.now() + (input.retentionDays || 90) * 86400000).toISOString(),
+        createdAt: nowIso,
+      };
+      setEvidence((prev) => [
+        created,
+        ...prev.map((e) => (e.caseId === input.caseId && e.title === input.title.trim() && e.status === 'active' ? { ...e, status: 'superseded' as const } : e)),
+      ]);
+      await appendSandboxAudit('EVIDENCE_ITEM_RECORDED', 'evidence', String(created.id), { version: nextVersion });
+      return created;
+    },
+    [apiFetch, appendSandboxAudit, evidence, mode, refreshLiveAuditLogs, user]
+  );
+
+  const purgeEvidenceAction = useCallback(
+    async (evidenceId: number, reason: string) => {
+      if (mode === 'firebase_live') {
+        await apiFetch(`/api/v1/evidence/${evidenceId}/purge`, {
+          method: 'POST',
+          body: JSON.stringify({ reason }),
+        });
+        const refreshed = (await apiFetch('/api/v1/evidence')) as EvidenceItemRecord[];
+        setEvidence(refreshed);
+        void refreshLiveAuditLogs();
+        return;
+      }
+      setEvidence((prev) =>
+        prev.map((e) => (e.id === evidenceId ? { ...e, status: 'purged', fileRef: 'PURGED_PER_RETENTION_OR_REQUEST' } : e))
+      );
+      await appendSandboxAudit('EVIDENCE_ITEM_PURGED', 'evidence', String(evidenceId), { reason });
+    },
+    [apiFetch, appendSandboxAudit, mode, refreshLiveAuditLogs]
+  );
+
+  const runUnifiedSearchAction = useCallback(
+    async (query: string, scope: 'all' | 'cases' | 'assets' | 'entities' | 'evidence' = 'all'): Promise<UnifiedSearchResult> => {
+      if (mode === 'firebase_live') {
+        const res = (await apiFetch('/api/v1/search', {
+          method: 'POST',
+          body: JSON.stringify({ query, scope }),
+        })) as UnifiedSearchResult;
+        const hist = (await apiFetch('/api/v1/search/history')) as SearchHistoryRecord[];
+        setSearchHistory(hist);
+        return res;
+      }
+      const q = query.trim().toLowerCase();
+      const matchedCases = (scope === 'all' || scope === 'cases')
+        ? cases.filter((c) => !q || `${c.title} ${c.purpose} ${c.caseCode} ${c.notes}`.toLowerCase().includes(q))
+        : [];
+      const matchedAssets = (scope === 'all' || scope === 'assets')
+        ? assets.filter((a) => !q || `${a.title} ${a.description} ${a.creator} ${a.sourceName}`.toLowerCase().includes(q))
+        : [];
+      const matchedEntities = (scope === 'all' || scope === 'entities')
+        ? entities.filter((e) => !q || `${e.name} ${e.entityType} ${e.sourceReference}`.toLowerCase().includes(q))
+        : [];
+      const matchedEvidence = (scope === 'all' || scope === 'evidence')
+        ? evidence.filter((ev) => !q || `${ev.title} ${ev.sha256Checksum}`.toLowerCase().includes(q))
+        : [];
+      const totalCount = matchedCases.length + matchedAssets.length + matchedEntities.length + matchedEvidence.length;
+      setSearchHistory((prev) => [
+        {
+          id: allocId(),
+          tenantId: user?.tenantId || 1,
+          userId: user?.id || 1,
+          queryText: query.trim(),
+          filters: { scope },
+          resultCount: totalCount,
+          isSaved: false,
+          savedName: null,
+          createdAt: new Date().toISOString(),
+        },
+        ...prev.slice(0, 49),
+      ]);
+      return {
+        query: query.trim(),
+        totalCount,
+        cases: matchedCases,
+        assets: matchedAssets,
+        entities: matchedEntities,
+        evidence: matchedEvidence,
+        completenessNote:
+          'Results reflect only records indexed in this workspace and permitted repositories. Absence of a result is not proof that a record does not exist.',
+      };
+    },
+    [apiFetch, assets, cases, entities, evidence, mode, user]
+  );
+
+  const saveSearchAction = useCallback(
+    async (searchId: number, savedName: string) => {
+      if (mode === 'firebase_live') {
+        await apiFetch(`/api/v1/search/history/${searchId}/save`, {
+          method: 'POST',
+          body: JSON.stringify({ savedName }),
+        });
+        const hist = (await apiFetch('/api/v1/search/history')) as SearchHistoryRecord[];
+        setSearchHistory(hist);
+        return;
+      }
+      setSearchHistory((prev) =>
+        prev.map((s) => (s.id === searchId ? { ...s, isSaved: true, savedName: savedName.trim() || 'Saved Query' } : s))
+      );
+    },
+    [apiFetch, mode]
+  );
+
+  const resolveAlertAction = useCallback(
+    async (alertId: number) => {
+      if (mode === 'firebase_live') {
+        await apiFetch(`/api/v1/alerts/${alertId}/resolve`, { method: 'POST' });
+        const refreshed = (await apiFetch('/api/v1/alerts')) as InvestigationAlertRecord[];
+        setAlerts(refreshed);
+        return;
+      }
+      setAlerts((prev) =>
+        prev.map((a) => (a.id === alertId ? { ...a, isResolved: true, resolvedAt: new Date().toISOString() } : a))
+      );
+    },
+    [apiFetch, mode]
+  );
+
+  const fetchCaseReportAction = useCallback(
+    async (caseId: number): Promise<CaseReportBundle> => {
+      if (mode === 'firebase_live') {
+        return (await apiFetch(`/api/v1/cases/${caseId}/report`)) as CaseReportBundle;
+      }
+      const caseRow = cases.find((c) => c.id === caseId);
+      if (!caseRow) throw new Error('Case not found.');
+      return {
+        caseRecord: caseRow,
+        probes: [],
+        matches: matches.filter((m) => m.caseId === caseId) as unknown as Array<Record<string, unknown>>,
+        evidence: evidence.filter((e) => e.caseId === caseId),
+        relationships: relationships.filter((r) => r.caseId === caseId),
+        alerts: alerts.filter((a) => a.caseId === caseId),
+        auditEvents: auditEvents.filter((a) => a.resourceId === String(caseId) || Number(a.metadata?.caseId) === caseId),
+        generatedAt: new Date().toISOString(),
+        limitationsNote:
+          'Verified facts (cryptographic hashes, audit events) are separated from source-reported metadata and analytical hypotheses.',
+      };
+    },
+    [alerts, apiFetch, auditEvents, cases, evidence, matches, mode, relationships]
+  );
+
   return (
     <WorkspaceContext.Provider
       value={{
@@ -1133,6 +1488,11 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         assets,
         jobs,
         auditEvents,
+        entities,
+        relationships,
+        evidence,
+        alerts,
+        searchHistory,
         activeProbe,
         setActiveProbe,
         lastMatchResponse,
@@ -1150,6 +1510,14 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         syncSourceAction,
         updatePolicyAction,
         runRetentionPurgeAction,
+        createEntityAction,
+        createRelationshipAction,
+        createEvidenceAction,
+        purgeEvidenceAction,
+        runUnifiedSearchAction,
+        saveSearchAction,
+        resolveAlertAction,
+        fetchCaseReportAction,
       }}
     >
       {children}

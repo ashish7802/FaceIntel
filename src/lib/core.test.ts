@@ -281,7 +281,7 @@ test('deduplication detects exact SHA-256 matches and near-duplicate 64-bit perc
 test('AES-256-GCM embedding encryption, audit hash chain, and SSRF allowlist guard work reliably', () => {
   const sampleVec = Array.from({ length: 128 }, (_, i) => Number((Math.sin(i) * 0.1).toFixed(5)));
   const encrypted = encryptEmbeddingVector(sampleVec);
-  assert.ok(encrypted.startsWith('v1:'));
+  assert.ok(encrypted.startsWith('v2:'));
   const decrypted = decryptEmbeddingVector(encrypted);
   assert.deepEqual(decrypted, sampleVec);
 

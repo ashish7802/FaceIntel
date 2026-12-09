@@ -16,6 +16,9 @@ import {
   Menu,
   X,
   AlertCircle,
+  Network,
+  FileCheck2,
+  FileText,
 } from 'lucide-react';
 import { WorkspaceProvider, useWorkspace } from './context/WorkspaceContext';
 import { SignInScreen } from './components/SignInScreen';
@@ -30,6 +33,9 @@ import { ReviewQueueView } from './components/ReviewQueueView';
 import { SourceManagementView } from './components/SourceManagementView';
 import { AuditLogsView } from './components/AuditLogsView';
 import { SettingsView } from './components/SettingsView';
+import { CorrelationEngineView } from './components/CorrelationEngineView';
+import { EvidenceVaultView } from './components/EvidenceVaultView';
+import { ReportsView } from './components/ReportsView';
 import type { ScreenId } from './lib/types';
 
 interface NavGroup {
@@ -43,6 +49,9 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { id: 'dashboard', label: 'Main Dashboard', icon: LayoutDashboard },
       { id: 'cases', label: 'Case Management', icon: FolderOpen },
+      { id: 'evidence', label: 'Evidence Vault', icon: FileCheck2 },
+      { id: 'correlation', label: 'Entity Correlation', icon: Network },
+      { id: 'reports', label: 'Case Reports', icon: FileText },
     ],
   },
   {
@@ -80,6 +89,9 @@ const SCREEN_TITLES: Record<ScreenId, string> = {
   matching: 'Authorized Face Matching',
   results: 'Search Results & Provenance',
   cases: 'Case Management',
+  evidence: 'Evidence Management Vault',
+  correlation: 'Intelligence Correlation Engine',
+  reports: 'Investigation Reports & Export',
   enrollment: 'Person Enrollment',
   reviews: 'Review Queue',
   sources: 'Source Management',
@@ -137,6 +149,12 @@ const WorkstationShell: React.FC = () => {
         return <FaceMatchingView />;
       case 'cases':
         return <CaseManagementView />;
+      case 'evidence':
+        return <EvidenceVaultView />;
+      case 'correlation':
+        return <CorrelationEngineView />;
+      case 'reports':
+        return <ReportsView />;
       case 'enrollment':
         return <PersonEnrollmentView />;
       case 'reviews':

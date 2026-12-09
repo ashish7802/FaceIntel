@@ -4,10 +4,13 @@ export type ScreenId =
   | 'dashboard'
   | 'discovery'
   | 'search'
-  | 'detection'
-  | 'matching'
   | 'results'
   | 'cases'
+  | 'evidence'
+  | 'correlation'
+  | 'reports'
+  | 'detection'
+  | 'matching'
   | 'enrollment'
   | 'reviews'
   | 'sources'
@@ -330,4 +333,99 @@ export interface DateTimeSearchFilter {
   sourceKeys: string[]; // empty = all enabled sources
   licenseFilter: string;
   includeDuplicates: boolean;
+}
+
+export type ConfidenceLabel = 'verified' | 'source_reported' | 'analytical_hypothesis';
+
+export interface EntityRecord {
+  id: number;
+  tenantId: number;
+  entityType: string;
+  name: string;
+  canonicalKey: string;
+  attributes: Record<string, unknown>;
+  sourceReference: string;
+  confidence: ConfidenceLabel;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EntityRelationshipRecord {
+  id: number;
+  tenantId: number;
+  fromEntityId: number;
+  toEntityId: number;
+  relationType: string;
+  caseId: number | null;
+  evidenceId: number | null;
+  sourceReference: string;
+  confidence: ConfidenceLabel;
+  notes: string;
+  createdAt: string;
+}
+
+export interface EvidenceItemRecord {
+  id: number;
+  tenantId: number;
+  caseId: number;
+  uploadedBy: number;
+  title: string;
+  evidenceType: string;
+  fileRef: string;
+  mimeType: string;
+  fileSize: number;
+  sha256Checksum: string;
+  version: number;
+  status: 'active' | 'superseded' | 'purged';
+  sourceUrl: string | null;
+  metadata: Record<string, unknown>;
+  retentionExpiresAt: string;
+  createdAt: string;
+}
+
+export interface SearchHistoryRecord {
+  id: number;
+  tenantId: number;
+  userId: number;
+  queryText: string;
+  filters: Record<string, unknown>;
+  resultCount: number;
+  isSaved: boolean;
+  savedName: string | null;
+  createdAt: string;
+}
+
+export interface InvestigationAlertRecord {
+  id: number;
+  tenantId: number;
+  caseId: number | null;
+  severity: 'info' | 'warning' | 'high' | 'critical';
+  alertType: string;
+  title: string;
+  description: string;
+  isResolved: boolean;
+  resolvedAt: string | null;
+  createdAt: string;
+}
+
+export interface UnifiedSearchResult {
+  query: string;
+  totalCount: number;
+  cases: CaseRecord[];
+  assets: IndexedImageAsset[];
+  entities: EntityRecord[];
+  evidence: EvidenceItemRecord[];
+  completenessNote: string;
+}
+
+export interface CaseReportBundle {
+  caseRecord: CaseRecord;
+  probes: ProbeRecord[];
+  matches: Array<Record<string, unknown>>;
+  evidence: EvidenceItemRecord[];
+  relationships: EntityRelationshipRecord[];
+  alerts: InvestigationAlertRecord[];
+  auditEvents: AuditEventRecord[];
+  generatedAt: string;
+  limitationsNote: string;
 }
