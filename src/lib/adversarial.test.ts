@@ -22,7 +22,7 @@ test('Firebase token claims reject mismatched audience or issuer', () => {
 
   assert.throws(
     () => validateTokenClaims({ ...valid, aud: 'other-project' } as DecodedIdToken, 'precise-iridium-v4cnq'),
-    /audience mismatch/i
+    /audience/i
   );
   assert.throws(
     () =>
@@ -30,7 +30,7 @@ test('Firebase token claims reject mismatched audience or issuer', () => {
         { ...valid, iss: 'https://evil.example.com/precise-iridium-v4cnq' } as DecodedIdToken,
         'precise-iridium-v4cnq'
       ),
-    /issuer mismatch/i
+    /issuer/i
   );
 });
 

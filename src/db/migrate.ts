@@ -207,6 +207,47 @@ export const MIGRATIONS: MigrationStep[] = [
       `);
     },
   },
+  {
+    version: '005_fail_closed_rls',
+    description: 'Enforce fail-closed FORCE ROW LEVEL SECURITY across all tenant-scoped tables and image_timestamps',
+    up: async (client) => {
+      for (const table of TENANT_SCOPED_TABLES) {
+        await client.query(`
+          ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY;
+          ALTER TABLE ${table} FORCE ROW LEVEL SECURITY;
+          DROP POLICY IF EXISTS tenant_isolation_policy ON ${table};
+          CREATE POLICY tenant_isolation_policy ON ${table}
+            USING (
+              tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::integer
+            )
+            WITH CHECK (
+              tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::integer
+            );
+        `);
+      }
+
+      await client.query(`
+        ALTER TABLE image_timestamps ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE image_timestamps FORCE ROW LEVEL SECURITY;
+        DROP POLICY IF EXISTS tenant_isolation_policy ON image_timestamps;
+        CREATE POLICY tenant_isolation_policy ON image_timestamps
+          USING (
+            EXISTS (
+              SELECT 1 FROM image_assets ia
+              WHERE ia.id = image_timestamps.asset_id
+                AND ia.tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::integer
+            )
+          )
+          WITH CHECK (
+            EXISTS (
+              SELECT 1 FROM image_assets ia
+              WHERE ia.id = image_timestamps.asset_id
+                AND ia.tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::integer
+            )
+          );
+      `);
+    },
+  },
 ];
 
 export async function runMigrations(

@@ -8,6 +8,7 @@ export type ScreenId =
   | 'cases'
   | 'evidence'
   | 'correlation'
+  | 'timeline'
   | 'reports'
   | 'detection'
   | 'matching'

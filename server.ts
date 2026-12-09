@@ -49,12 +49,14 @@ import {
   createOrMergeEntity,
   executeUnifiedSearch,
   getCaseIntelligenceBundle,
+  getCorrelationInsights,
   listEntities,
   listEntityRelationships,
   listEvidenceItems,
   listInvestigationAlerts,
   listSearchHistory,
   listTenantUsers,
+  listUnifiedTimeline,
   purgeEvidenceItem,
   resolveInvestigationAlert,
   saveSearchHistoryItem,
@@ -844,6 +846,23 @@ async function startServer() {
       return res.json(bundle);
     } catch {
       return res.status(500).json({ error: 'Failed to build case intelligence report.' });
+    }
+  });
+
+  v1.get('/timeline', async (req: AuthRequest, res) => {
+    try {
+      const caseId = req.query.caseId ? Number(req.query.caseId) : undefined;
+      return res.json(await listUnifiedTimeline(req.dbUser!.tenantId, caseId));
+    } catch {
+      return res.status(500).json({ error: 'Failed to load investigation timeline.' });
+    }
+  });
+
+  v1.get('/correlations/insights', async (req: AuthRequest, res) => {
+    try {
+      return res.json(await getCorrelationInsights(req.dbUser!.tenantId));
+    } catch {
+      return res.status(500).json({ error: 'Failed to compute correlation insights.' });
     }
   });
 

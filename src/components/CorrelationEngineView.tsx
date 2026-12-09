@@ -45,9 +45,43 @@ export const CorrelationEngineView: React.FC = () => {
 
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [graphCaseFilter, setGraphCaseFilter] = useState<number>(0);
+  const [graphTypeFilter, setGraphTypeFilter] = useState<string>('all');
+  const [selectedNodeId, setSelectedNodeId] = useState<number | null>(null);
 
   const entityMap = useMemo(() => new Map(entities.map((e) => [e.id, e])), [entities]);
   const unresolvedConflicts = alerts.filter((a) => !a.isResolved && a.alertType === 'SOURCE_CONFLICT_DETECTED');
+
+  const filteredRelationships = useMemo(
+    () =>
+      relationships.filter((r) => (graphCaseFilter === 0 ? true : r.caseId === graphCaseFilter)),
+    [graphCaseFilter, relationships]
+  );
+
+  const filteredEntities = useMemo(
+    () =>
+      entities.filter((e) => (graphTypeFilter === 'all' ? true : e.entityType === graphTypeFilter)),
+    [entities, graphTypeFilter]
+  );
+
+  const graphPositions = useMemo(() => {
+    const nodes = filteredEntities.slice(0, 14);
+    const cx = 320;
+    const cy = 170;
+    const rx = 220;
+    const ry = 120;
+    const pos = new Map<number, { x: number; y: number }>();
+    nodes.forEach((n, idx) => {
+      const angle = (idx / Math.max(1, nodes.length)) * Math.PI * 2 - Math.PI / 2;
+      pos.set(n.id, {
+        x: Math.round(cx + Math.cos(angle) * rx),
+        y: Math.round(cy + Math.sin(angle) * ry),
+      });
+    });
+    return pos;
+  }, [filteredEntities]);
+
+  const selectedEntity = selectedNodeId ? entityMap.get(selectedNodeId) || null : null;
 
   const handleCreateEntity = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -353,8 +387,142 @@ export const CorrelationEngineView: React.FC = () => {
           </section>
         </div>
 
-        {/* Right: Correlation Graph Table & Entities */}
+        {/* Right: Interactive Graph + Correlation Edges + Entities */}
         <div className="lg:col-span-7 space-y-6">
+          <section className="bg-[#0E1525] border border-slate-800/80 rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
+              <h2 className="font-display text-sm font-semibold text-slate-100 flex items-center gap-2">
+                <Network className="w-4 h-4 text-sky-400" />
+                <span>Interactive Relationship Graph</span>
+              </h2>
+              <div className="flex items-center gap-2 text-xs">
+                <select
+                  aria-label="Filter graph by entity type"
+                  value={graphTypeFilter}
+                  onChange={(e) => setGraphTypeFilter(e.target.value)}
+                  className="px-2 py-1 rounded bg-[#070B14] border border-slate-700 text-slate-200"
+                >
+                  <option value="all">All Types</option>
+                  {ENTITY_TYPES.map((t) => (
+                    <option key={t} value={t}>{t.replace('_', ' ')}</option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Filter graph by case"
+                  value={graphCaseFilter}
+                  onChange={(e) => setGraphCaseFilter(Number(e.target.value))}
+                  className="px-2 py-1 rounded bg-[#070B14] border border-slate-700 text-slate-200"
+                >
+                  <option value={0}>All Cases</option>
+                  {cases.map((c) => (
+                    <option key={c.id} value={c.id}>{c.caseCode}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {filteredEntities.length === 0 ? (
+              <div className="py-10 text-center text-xs text-slate-400">
+                Register entities on the left to visualize the correlation graph.
+              </div>
+            ) : (
+              <div className="bg-[#070B14] border border-slate-800 rounded-lg overflow-hidden">
+                <svg viewBox="0 0 640 340" className="w-full h-72 select-none" role="img" aria-label="Entity relationship graph">
+                  {filteredRelationships.map((rel) => {
+                    const p1 = graphPositions.get(rel.fromEntityId);
+                    const p2 = graphPositions.get(rel.toEntityId);
+                    if (!p1 || !p2) return null;
+                    const stroke =
+                      rel.confidence === 'verified'
+                        ? '#10b981'
+                        : rel.confidence === 'analytical_hypothesis'
+                          ? '#f59e0b'
+                          : '#38bdf8';
+                    return (
+                      <g key={rel.id}>
+                        <line
+                          x1={p1.x}
+                          y1={p1.y}
+                          x2={p2.x}
+                          y2={p2.y}
+                          stroke={stroke}
+                          strokeWidth={1.6}
+                          strokeDasharray={rel.confidence === 'analytical_hypothesis' ? '4 4' : undefined}
+                          opacity={0.75}
+                        />
+                        <text
+                          x={(p1.x + p2.x) / 2}
+                          y={(p1.y + p2.y) / 2 - 4}
+                          textAnchor="middle"
+                          fill="#94a3b8"
+                          fontSize="9"
+                          fontFamily="monospace"
+                        >
+                          {rel.relationType}
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                  {filteredEntities.slice(0, 14).map((ent) => {
+                    const pt = graphPositions.get(ent.id);
+                    if (!pt) return null;
+                    const isSelected = selectedNodeId === ent.id;
+                    return (
+                      <g
+                        key={ent.id}
+                        className="cursor-pointer"
+                        onClick={() => setSelectedNodeId(ent.id === selectedNodeId ? null : ent.id)}
+                      >
+                        <circle
+                          cx={pt.x}
+                          cy={pt.y}
+                          r={isSelected ? 18 : 14}
+                          fill="#0E1525"
+                          stroke={isSelected ? '#38bdf8' : '#475569'}
+                          strokeWidth={isSelected ? 2.5 : 1.5}
+                        />
+                        <text
+                          x={pt.x}
+                          y={pt.y + 3}
+                          textAnchor="middle"
+                          fill="#e2e8f0"
+                          fontSize="9"
+                          fontWeight="600"
+                        >
+                          {ent.entityType.slice(0, 3).toUpperCase()}
+                        </text>
+                        <text
+                          x={pt.x}
+                          y={pt.y + 28}
+                          textAnchor="middle"
+                          fill="#cbd5e1"
+                          fontSize="10"
+                        >
+                          {ent.name.slice(0, 18)}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </svg>
+              </div>
+            )}
+
+            {selectedEntity && (
+              <div className="p-3.5 rounded-lg bg-[#070B14] border border-sky-800/60 text-xs space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-sky-300">
+                    {selectedEntity.name} ({selectedEntity.entityType})
+                  </span>
+                  <span className="font-mono text-slate-400">{selectedEntity.confidence}</span>
+                </div>
+                <p className="font-mono text-[11px] text-slate-400 break-all">
+                  Source: {selectedEntity.sourceReference}
+                </p>
+              </div>
+            )}
+          </section>
+
           <section className="bg-[#0E1525] border border-slate-800/80 rounded-xl overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-800/80 flex items-center justify-between">
               <h2 className="font-display text-sm font-semibold text-slate-100 flex items-center gap-2">

@@ -19,6 +19,7 @@ import {
   Network,
   FileCheck2,
   FileText,
+  Clock,
 } from 'lucide-react';
 import { WorkspaceProvider, useWorkspace } from './context/WorkspaceContext';
 import { SignInScreen } from './components/SignInScreen';
@@ -36,6 +37,7 @@ import { SettingsView } from './components/SettingsView';
 import { CorrelationEngineView } from './components/CorrelationEngineView';
 import { EvidenceVaultView } from './components/EvidenceVaultView';
 import { ReportsView } from './components/ReportsView';
+import { TimelineView } from './components/TimelineView';
 import type { ScreenId } from './lib/types';
 
 interface NavGroup {
@@ -51,6 +53,7 @@ const NAV_GROUPS: NavGroup[] = [
       { id: 'cases', label: 'Case Management', icon: FolderOpen },
       { id: 'evidence', label: 'Evidence Vault', icon: FileCheck2 },
       { id: 'correlation', label: 'Entity Correlation', icon: Network },
+      { id: 'timeline', label: 'Timeline', icon: Clock },
       { id: 'reports', label: 'Case Reports', icon: FileText },
     ],
   },
@@ -91,6 +94,7 @@ const SCREEN_TITLES: Record<ScreenId, string> = {
   cases: 'Case Management',
   evidence: 'Evidence Management Vault',
   correlation: 'Intelligence Correlation Engine',
+  timeline: 'Unified Investigation Timeline',
   reports: 'Investigation Reports & Export',
   enrollment: 'Person Enrollment',
   reviews: 'Review Queue',
@@ -153,6 +157,8 @@ const WorkstationShell: React.FC = () => {
         return <EvidenceVaultView />;
       case 'correlation':
         return <CorrelationEngineView />;
+      case 'timeline':
+        return <TimelineView />;
       case 'reports':
         return <ReportsView />;
       case 'enrollment':

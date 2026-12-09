@@ -1,5 +1,5 @@
 import { and, desc, eq, gt, isNull, lte, sql } from 'drizzle-orm';
-import { db, withTenantTransaction } from './index.ts';
+import { db, withTenantTransaction, type AppDbTransaction } from './index.ts';
 import {
   auditEvents,
   authorizations,
@@ -37,63 +37,84 @@ import type { DetectedFaceBox, QualityState, ReviewDecision } from '../lib/types
 
 export const PINNED_MODEL_KEY = 'faceapi-ssd-mobilenetv1-resnet128-v1';
 
-export async function appendAuditEvent(params: {
-  tenantId: number;
-  actorId?: number | null;
-  actorEmail: string;
-  actorRole: string;
-  action: string;
-  resourceType: string;
-  resourceId: string;
-  policyVersion?: string;
-  metadata?: Record<string, unknown>;
-}) {
+async function writeAuditEventInTx(
+  tx: AppDbTransaction,
+  params: {
+    tenantId: number;
+    actorId?: number | null;
+    actorEmail: string;
+    actorRole: string;
+    action: string;
+    resourceType: string;
+    resourceId: string;
+    policyVersion?: string;
+    metadata?: Record<string, unknown>;
+  }
+) {
+  // Serialize audit chain writes per tenant to prevent prevHash forks under concurrency
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(${params.tenantId})`);
+
+  const latest = await tx
+    .select({ eventHash: auditEvents.eventHash })
+    .from(auditEvents)
+    .where(eq(auditEvents.tenantId, params.tenantId))
+    .orderBy(desc(auditEvents.id))
+    .limit(1);
+
+  const prevHash = latest.length > 0 ? latest[0].eventHash : 'GENESIS';
+  const timestamp = new Date();
+  const metadata = params.metadata || {};
+  const eventHash = computeAuditEventHash({
+    prevHash,
+    tenantId: params.tenantId,
+    actorEmail: params.actorEmail,
+    action: params.action,
+    resourceType: params.resourceType,
+    resourceId: params.resourceId,
+    timestampIso: timestamp.toISOString(),
+    metadata,
+  });
+
+  const inserted = await tx
+    .insert(auditEvents)
+    .values({
+      tenantId: params.tenantId,
+      actorId: params.actorId ?? null,
+      actorEmail: params.actorEmail,
+      actorRole: params.actorRole,
+      action: params.action,
+      resourceType: params.resourceType,
+      resourceId: params.resourceId,
+      policyVersion: params.policyVersion || 'tenant-policy-v1.1',
+      metadata,
+      prevHash,
+      eventHash,
+      timestamp,
+    })
+    .returning();
+
+  return inserted[0];
+}
+
+export async function appendAuditEvent(
+  params: {
+    tenantId: number;
+    actorId?: number | null;
+    actorEmail: string;
+    actorRole: string;
+    action: string;
+    resourceType: string;
+    resourceId: string;
+    policyVersion?: string;
+    metadata?: Record<string, unknown>;
+  },
+  existingTx?: AppDbTransaction
+) {
   try {
-    return await db.transaction(async (tx) => {
-      // Serialize audit chain writes per tenant to prevent prevHash forks under concurrency
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(${params.tenantId})`);
-
-      const latest = await tx
-        .select({ eventHash: auditEvents.eventHash })
-        .from(auditEvents)
-        .where(eq(auditEvents.tenantId, params.tenantId))
-        .orderBy(desc(auditEvents.id))
-        .limit(1);
-
-      const prevHash = latest.length > 0 ? latest[0].eventHash : 'GENESIS';
-      const timestamp = new Date();
-      const metadata = params.metadata || {};
-      const eventHash = computeAuditEventHash({
-        prevHash,
-        tenantId: params.tenantId,
-        actorEmail: params.actorEmail,
-        action: params.action,
-        resourceType: params.resourceType,
-        resourceId: params.resourceId,
-        timestampIso: timestamp.toISOString(),
-        metadata,
-      });
-
-      const inserted = await tx
-        .insert(auditEvents)
-        .values({
-          tenantId: params.tenantId,
-          actorId: params.actorId ?? null,
-          actorEmail: params.actorEmail,
-          actorRole: params.actorRole,
-          action: params.action,
-          resourceType: params.resourceType,
-          resourceId: params.resourceId,
-          policyVersion: params.policyVersion || 'tenant-policy-v1.1',
-          metadata,
-          prevHash,
-          eventHash,
-          timestamp,
-        })
-        .returning();
-
-      return inserted[0];
-    });
+    if (existingTx) {
+      return await writeAuditEventInTx(existingTx, params);
+    }
+    return await withTenantTransaction(params.tenantId, (tx) => writeAuditEventInTx(tx, params));
   } catch (error) {
     console.error('Audit append failed:', error);
     throw new Error('Failed to record immutable audit event.', { cause: error });
@@ -332,11 +353,13 @@ export async function updateTenantPolicy(
 
 export async function listCases(tenantId: number) {
   try {
-    return await db
-      .select()
-      .from(cases)
-      .where(eq(cases.tenantId, tenantId))
-      .orderBy(desc(cases.createdAt));
+    return await withTenantTransaction(tenantId, async (tx) =>
+      tx
+        .select()
+        .from(cases)
+        .where(eq(cases.tenantId, tenantId))
+        .orderBy(desc(cases.createdAt))
+    );
   } catch (error) {
     console.error('listCases failed:', error);
     throw new Error('Failed to load cases.', { cause: error });
@@ -596,22 +619,25 @@ export async function enrollPersonFace(
         })
         .returning();
 
-      await appendAuditEvent({
-        tenantId: user.tenantId,
-        actorId: user.id,
-        actorEmail: user.email,
-        actorRole: user.role,
-        action: 'BIOMETRIC_ENROLLMENT_CREATED',
-        resourceType: 'enrollment',
-        resourceId: String(created.id),
-        metadata: {
-          personId,
-          authorizationId: auth.id,
-          modelKey: model.modelKey,
-          retainRawImage: input.retainRawImage,
-          qualityScore: input.qualityScore,
+      await appendAuditEvent(
+        {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorRole: user.role,
+          action: 'BIOMETRIC_ENROLLMENT_CREATED',
+          resourceType: 'enrollment',
+          resourceId: String(created.id),
+          metadata: {
+            personId,
+            authorizationId: auth.id,
+            modelKey: model.modelKey,
+            retainRawImage: input.retainRawImage,
+            qualityScore: input.qualityScore,
+          },
         },
-      });
+        tx
+      );
 
       // Never return raw embeddingVec or embeddingEncrypted in API responses
       return {
@@ -670,16 +696,19 @@ export async function revokeAuthorization(
         .set({ status: 'revoked' })
         .where(and(eq(persons.id, auth.personId), eq(persons.tenantId, user.tenantId)));
 
-      await appendAuditEvent({
-        tenantId: user.tenantId,
-        actorId: user.id,
-        actorEmail: user.email,
-        actorRole: user.role,
-        action: 'AUTHORIZATION_REVOKED_AND_VECTOR_PURGED',
-        resourceType: 'authorization',
-        resourceId: String(authorizationId),
-        metadata: { personId: auth.personId, reason: auth.revocationReason },
-      });
+      await appendAuditEvent(
+        {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorRole: user.role,
+          action: 'AUTHORIZATION_REVOKED_AND_VECTOR_PURGED',
+          resourceType: 'authorization',
+          resourceId: String(authorizationId),
+          metadata: { personId: auth.personId, reason: auth.revocationReason },
+        },
+        tx
+      );
 
       return auth;
     });
@@ -1087,20 +1116,23 @@ export async function submitHumanReview(
         .set({ status: decision })
         .where(and(eq(matches.id, matchId), eq(matches.tenantId, user.tenantId)));
 
-      await appendAuditEvent({
-        tenantId: user.tenantId,
-        actorId: user.id,
-        actorEmail: user.email,
-        actorRole: user.role,
-        action: 'HUMAN_REVIEW_SUBMITTED',
-        resourceType: 'match',
-        resourceId: String(matchId),
-        metadata: {
-          decision,
-          originalScore: matchRow.score,
-          reasonLength: reason.trim().length,
+      await appendAuditEvent(
+        {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorRole: user.role,
+          action: 'HUMAN_REVIEW_SUBMITTED',
+          resourceType: 'match',
+          resourceId: String(matchId),
+          metadata: {
+            decision,
+            originalScore: matchRow.score,
+            reasonLength: reason.trim().length,
+          },
         },
-      });
+        tx
+      );
 
       return review;
     });
@@ -1475,19 +1507,22 @@ export async function runRetentionPurge(user: DbUserContext) {
         .where(and(eq(probes.tenantId, user.tenantId), lte(probes.deleteAfter, now)))
         .returning();
 
-      await appendAuditEvent({
-        tenantId: user.tenantId,
-        actorId: user.id,
-        actorEmail: user.email,
-        actorRole: user.role,
-        action: 'RETENTION_CLEANUP_EXECUTED',
-        resourceType: 'retention_job',
-        resourceId: `job_${Date.now()}`,
-        metadata: {
-          expiredEnrollmentsPurged: expiredEnrollmentsCount,
-          expiredProbesPurged: expiredProbes.length,
+      await appendAuditEvent(
+        {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorRole: user.role,
+          action: 'RETENTION_CLEANUP_EXECUTED',
+          resourceType: 'retention_job',
+          resourceId: `job_${Date.now()}`,
+          metadata: {
+            expiredEnrollmentsPurged: expiredEnrollmentsCount,
+            expiredProbesPurged: expiredProbes.length,
+          },
         },
-      });
+        tx
+      );
 
       return {
         expiredEnrollmentsPurged: expiredEnrollmentsCount,
@@ -1535,16 +1570,19 @@ export async function deletePersonAndBiometrics(user: DbUserContext, personId: n
       .where(and(eq(persons.id, personId), eq(persons.tenantId, user.tenantId)))
       .returning();
 
-    await appendAuditEvent({
-      tenantId: user.tenantId,
-      actorId: user.id,
-      actorEmail: user.email,
-      actorRole: user.role,
-      action: 'PERSON_BIOMETRICS_DELETED',
-      resourceType: 'person',
-      resourceId: String(personId),
-      metadata: { externalRef: person.externalRef },
-    });
+    await appendAuditEvent(
+      {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'PERSON_BIOMETRICS_DELETED',
+        resourceType: 'person',
+        resourceId: String(personId),
+        metadata: { externalRef: person.externalRef },
+      },
+      tx
+    );
 
     return deleted;
   });
@@ -1583,16 +1621,19 @@ export async function rotateTenantEncryptionKeys(user: DbUserContext) {
       }
     }
 
-    await appendAuditEvent({
-      tenantId: user.tenantId,
-      actorId: user.id,
-      actorEmail: user.email,
-      actorRole: user.role,
-      action: 'ENCRYPTION_KEYS_ROTATED',
-      resourceType: 'tenant_keyring',
-      resourceId: String(user.tenantId),
-      metadata: { activeKeyId, inspectedCount: rows.length, rotatedCount },
-    });
+    await appendAuditEvent(
+      {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'ENCRYPTION_KEYS_ROTATED',
+        resourceType: 'tenant_keyring',
+        resourceId: String(user.tenantId),
+        metadata: { activeKeyId, inspectedCount: rows.length, rotatedCount },
+      },
+      tx
+    );
 
     return { activeKeyId, inspectedCount: rows.length, rotatedCount };
   });

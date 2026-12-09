@@ -84,10 +84,18 @@ test('authentication enforces least-privilege role provisioning, MFA, and RBAC',
     assert.equal(resolveInitialRoleForUser({ email: 'admin@org.test', email_verified: true }), 'org_admin');
     assert.equal(resolveInitialRoleForUser({ email: 'owner@org.test', email_verified: true }), 'platform_owner');
 
-    const noMfaToken = { uid: 'u1', email: 'op@org.test', firebase: {} } as unknown as DecodedIdToken;
+    const noMfaToken = {
+      uid: 'u1',
+      email: 'op@org.test',
+      aud: 'precise-iridium-v4cnq',
+      iss: 'https://securetoken.google.com/precise-iridium-v4cnq',
+      firebase: {},
+    } as unknown as DecodedIdToken;
     const mfaToken = {
       uid: 'u2',
       email: 'op2@org.test',
+      aud: 'precise-iridium-v4cnq',
+      iss: 'https://securetoken.google.com/precise-iridium-v4cnq',
       firebase: { sign_in_second_factor: 'totp' },
     } as unknown as DecodedIdToken;
 

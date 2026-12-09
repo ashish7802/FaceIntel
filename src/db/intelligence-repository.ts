@@ -1,5 +1,5 @@
 import { and, desc, eq, ilike, or } from 'drizzle-orm';
-import { db } from './index.ts';
+import { db, withTenantTransaction } from './index.ts';
 import {
   auditEvents,
   cases,
@@ -94,10 +94,12 @@ export async function listTenantsForOwner() {
 // ============================================================================
 
 export async function listEvidenceItems(tenantId: number, caseId?: number) {
-  const cond = caseId
-    ? and(eq(evidenceItems.tenantId, tenantId), eq(evidenceItems.caseId, caseId))
-    : eq(evidenceItems.tenantId, tenantId);
-  return db.select().from(evidenceItems).where(cond).orderBy(desc(evidenceItems.createdAt));
+  return withTenantTransaction(tenantId, async (tx) => {
+    const cond = caseId
+      ? and(eq(evidenceItems.tenantId, tenantId), eq(evidenceItems.caseId, caseId))
+      : eq(evidenceItems.tenantId, tenantId);
+    return tx.select().from(evidenceItems).where(cond).orderBy(desc(evidenceItems.createdAt));
+  });
 }
 
 export async function createEvidenceItem(
@@ -224,7 +226,9 @@ export async function purgeEvidenceItem(user: DbUserContext, evidenceId: number,
 // ============================================================================
 
 export async function listEntities(tenantId: number) {
-  return db.select().from(entities).where(eq(entities.tenantId, tenantId)).orderBy(desc(entities.updatedAt));
+  return withTenantTransaction(tenantId, async (tx) =>
+    tx.select().from(entities).where(eq(entities.tenantId, tenantId)).orderBy(desc(entities.updatedAt))
+  );
 }
 
 export async function createOrMergeEntity(
@@ -317,11 +321,13 @@ export async function createOrMergeEntity(
 }
 
 export async function listEntityRelationships(tenantId: number) {
-  return db
-    .select()
-    .from(entityRelationships)
-    .where(eq(entityRelationships.tenantId, tenantId))
-    .orderBy(desc(entityRelationships.createdAt));
+  return withTenantTransaction(tenantId, async (tx) =>
+    tx
+      .select()
+      .from(entityRelationships)
+      .where(eq(entityRelationships.tenantId, tenantId))
+      .orderBy(desc(entityRelationships.createdAt))
+  );
 }
 
 export async function createEntityRelationship(
@@ -551,12 +557,14 @@ export async function executeUnifiedSearch(
 }
 
 export async function listSearchHistory(tenantId: number, userId: number) {
-  return db
-    .select()
-    .from(searchHistory)
-    .where(and(eq(searchHistory.tenantId, tenantId), eq(searchHistory.userId, userId)))
-    .orderBy(desc(searchHistory.createdAt))
-    .limit(50);
+  return withTenantTransaction(tenantId, async (tx) =>
+    tx
+      .select()
+      .from(searchHistory)
+      .where(and(eq(searchHistory.tenantId, tenantId), eq(searchHistory.userId, userId)))
+      .orderBy(desc(searchHistory.createdAt))
+      .limit(50)
+  );
 }
 
 export async function saveSearchHistoryItem(
@@ -564,12 +572,14 @@ export async function saveSearchHistoryItem(
   searchId: number,
   savedName: string
 ) {
-  const [updated] = await db
-    .update(searchHistory)
-    .set({ isSaved: true, savedName: savedName.trim().slice(0, 80) || 'Saved Query' })
-    .where(and(eq(searchHistory.id, searchId), eq(searchHistory.tenantId, user.tenantId)))
-    .returning();
-  return updated || null;
+  return withTenantTransaction(user.tenantId, async (tx) => {
+    const [updated] = await tx
+      .update(searchHistory)
+      .set({ isSaved: true, savedName: savedName.trim().slice(0, 80) || 'Saved Query' })
+      .where(and(eq(searchHistory.id, searchId), eq(searchHistory.tenantId, user.tenantId)))
+      .returning();
+    return updated || null;
+  });
 }
 
 // ============================================================================
@@ -577,62 +587,225 @@ export async function saveSearchHistoryItem(
 // ============================================================================
 
 export async function listInvestigationAlerts(tenantId: number) {
-  return db
-    .select()
-    .from(investigationAlerts)
-    .where(eq(investigationAlerts.tenantId, tenantId))
-    .orderBy(desc(investigationAlerts.createdAt))
-    .limit(100);
+  return withTenantTransaction(tenantId, async (tx) =>
+    tx
+      .select()
+      .from(investigationAlerts)
+      .where(eq(investigationAlerts.tenantId, tenantId))
+      .orderBy(desc(investigationAlerts.createdAt))
+      .limit(100)
+  );
 }
 
 export async function resolveInvestigationAlert(user: DbUserContext, alertId: number) {
-  const [updated] = await db
-    .update(investigationAlerts)
-    .set({
-      isResolved: true,
-      resolvedBy: user.id,
-      resolvedAt: new Date(),
-    })
-    .where(and(eq(investigationAlerts.id, alertId), eq(investigationAlerts.tenantId, user.tenantId)))
-    .returning();
-  return updated || null;
+  return withTenantTransaction(user.tenantId, async (tx) => {
+    const [updated] = await tx
+      .update(investigationAlerts)
+      .set({
+        isResolved: true,
+        resolvedBy: user.id,
+        resolvedAt: new Date(),
+      })
+      .where(and(eq(investigationAlerts.id, alertId), eq(investigationAlerts.tenantId, user.tenantId)))
+      .returning();
+    return updated || null;
+  });
 }
 
 export async function getCaseIntelligenceBundle(tenantId: number, caseId: number) {
-  const [caseRow] = await db
-    .select()
-    .from(cases)
-    .where(and(eq(cases.id, caseId), eq(cases.tenantId, tenantId)))
-    .limit(1);
+  return withTenantTransaction(tenantId, async (tx) => {
+    const [caseRow] = await tx
+      .select()
+      .from(cases)
+      .where(and(eq(cases.id, caseId), eq(cases.tenantId, tenantId)))
+      .limit(1);
 
-  if (!caseRow) return null;
+    if (!caseRow) return null;
 
-  const [caseProbes, caseMatches, caseEvidence, caseRels, caseAlerts, tenantAudit] =
-    await Promise.all([
-      db.select().from(probes).where(and(eq(probes.caseId, caseId), eq(probes.tenantId, tenantId))),
-      db.select().from(matches).where(and(eq(matches.caseId, caseId), eq(matches.tenantId, tenantId))),
-      db.select().from(evidenceItems).where(and(eq(evidenceItems.caseId, caseId), eq(evidenceItems.tenantId, tenantId))),
-      db.select().from(entityRelationships).where(and(eq(entityRelationships.caseId, caseId), eq(entityRelationships.tenantId, tenantId))),
-      db.select().from(investigationAlerts).where(and(eq(investigationAlerts.caseId, caseId), eq(investigationAlerts.tenantId, tenantId))),
-      db.select().from(auditEvents).where(eq(auditEvents.tenantId, tenantId)).orderBy(desc(auditEvents.id)).limit(100),
+    const [caseProbes, caseMatches, caseEvidence, caseRels, caseAlerts, tenantAudit] =
+      await Promise.all([
+        tx.select().from(probes).where(and(eq(probes.caseId, caseId), eq(probes.tenantId, tenantId))),
+        tx.select().from(matches).where(and(eq(matches.caseId, caseId), eq(matches.tenantId, tenantId))),
+        tx.select().from(evidenceItems).where(and(eq(evidenceItems.caseId, caseId), eq(evidenceItems.tenantId, tenantId))),
+        tx.select().from(entityRelationships).where(and(eq(entityRelationships.caseId, caseId), eq(entityRelationships.tenantId, tenantId))),
+        tx.select().from(investigationAlerts).where(and(eq(investigationAlerts.caseId, caseId), eq(investigationAlerts.tenantId, tenantId))),
+        tx.select().from(auditEvents).where(eq(auditEvents.tenantId, tenantId)).orderBy(desc(auditEvents.id)).limit(100),
+      ]);
+
+    const relatedAudit = tenantAudit.filter(
+      (a) =>
+        (a.resourceType === 'case' && a.resourceId === String(caseId)) ||
+        Number((a.metadata || {}).caseId) === caseId
+    );
+
+    return {
+      caseRecord: caseRow,
+      probes: caseProbes,
+      matches: caseMatches,
+      evidence: caseEvidence,
+      relationships: caseRels,
+      alerts: caseAlerts,
+      auditEvents: relatedAudit,
+      generatedAt: new Date().toISOString(),
+      limitationsNote:
+        'Verified facts (cryptographic hashes, audit events) are separated from source-reported metadata and analytical hypotheses (entity correlations, unreviewed similarity leads).',
+    };
+  });
+}
+
+export async function listUnifiedTimeline(tenantId: number, caseId?: number) {
+  return withTenantTransaction(tenantId, async (tx) => {
+    const [caseRows, evRows, relRows, auditRows, alertRows] = await Promise.all([
+      tx.select().from(cases).where(eq(cases.tenantId, tenantId)).orderBy(desc(cases.createdAt)).limit(50),
+      tx.select().from(evidenceItems).where(eq(evidenceItems.tenantId, tenantId)).orderBy(desc(evidenceItems.createdAt)).limit(100),
+      tx.select().from(entityRelationships).where(eq(entityRelationships.tenantId, tenantId)).orderBy(desc(entityRelationships.createdAt)).limit(100),
+      tx.select().from(auditEvents).where(eq(auditEvents.tenantId, tenantId)).orderBy(desc(auditEvents.timestamp)).limit(150),
+      tx.select().from(investigationAlerts).where(eq(investigationAlerts.tenantId, tenantId)).orderBy(desc(investigationAlerts.createdAt)).limit(50),
     ]);
 
-  const relatedAudit = tenantAudit.filter(
-    (a) =>
-      (a.resourceType === 'case' && a.resourceId === String(caseId)) ||
-      Number((a.metadata || {}).caseId) === caseId
-  );
+    type TimelineItem = {
+      id: string;
+      timestamp: string;
+      category: 'case' | 'evidence' | 'correlation' | 'audit' | 'alert';
+      title: string;
+      detail: string;
+      caseId: number | null;
+      sourceReference: string;
+      confidence: 'verified' | 'source_reported' | 'analytical_hypothesis';
+    };
 
-  return {
-    caseRecord: caseRow,
-    probes: caseProbes,
-    matches: caseMatches,
-    evidence: caseEvidence,
-    relationships: caseRels,
-    alerts: caseAlerts,
-    auditEvents: relatedAudit,
-    generatedAt: new Date().toISOString(),
-    limitationsNote:
-      'Verified facts (cryptographic hashes, audit events) are separated from source-reported metadata and analytical hypotheses (entity correlations, unreviewed similarity leads).',
-  };
+    const items: TimelineItem[] = [];
+
+    for (const c of caseRows) {
+      if (caseId && c.id !== caseId) continue;
+      items.push({
+        id: `case-${c.id}`,
+        timestamp: c.createdAt.toISOString(),
+        category: 'case',
+        title: `Case Created: ${c.caseCode} — ${c.title}`,
+        detail: `Purpose: ${c.purpose} (${c.status})`,
+        caseId: c.id,
+        sourceReference: `case:${c.caseCode}`,
+        confidence: 'verified',
+      });
+    }
+
+    for (const ev of evRows) {
+      if (caseId && ev.caseId !== caseId) continue;
+      items.push({
+        id: `evidence-${ev.id}`,
+        timestamp: ev.createdAt.toISOString(),
+        category: 'evidence',
+        title: `Evidence Recorded: ${ev.title} (v${ev.version})`,
+        detail: `SHA-256 ${ev.sha256Checksum.slice(0, 16)}... · Status: ${ev.status}`,
+        caseId: ev.caseId,
+        sourceReference: ev.sourceUrl || ev.fileRef,
+        confidence: 'verified',
+      });
+    }
+
+    for (const rel of relRows) {
+      if (caseId && rel.caseId !== caseId) continue;
+      items.push({
+        id: `rel-${rel.id}`,
+        timestamp: rel.createdAt.toISOString(),
+        category: 'correlation',
+        title: `Relationship Linked: ${rel.relationType}`,
+        detail: rel.notes || `Entities #${rel.fromEntityId} -> #${rel.toEntityId}`,
+        caseId: rel.caseId,
+        sourceReference: rel.sourceReference,
+        confidence: rel.confidence as TimelineItem['confidence'],
+      });
+    }
+
+    for (const al of alertRows) {
+      if (caseId && al.caseId !== caseId) continue;
+      items.push({
+        id: `alert-${al.id}`,
+        timestamp: al.createdAt.toISOString(),
+        category: 'alert',
+        title: `Alert (${al.severity}): ${al.title}`,
+        detail: al.description,
+        caseId: al.caseId,
+        sourceReference: al.alertType,
+        confidence: 'source_reported',
+      });
+    }
+
+    for (const au of auditRows) {
+      const auCaseId = au.resourceType === 'case' ? Number(au.resourceId) : Number((au.metadata || {}).caseId || 0) || null;
+      if (caseId && auCaseId !== caseId) continue;
+      items.push({
+        id: `audit-${au.id}`,
+        timestamp: au.timestamp.toISOString(),
+        category: 'audit',
+        title: `Audit: ${au.action}`,
+        detail: `${au.actorEmail} (${au.actorRole}) on ${au.resourceType}:${au.resourceId}`,
+        caseId: auCaseId,
+        sourceReference: au.eventHash.slice(0, 16),
+        confidence: 'verified',
+      });
+    }
+
+    items.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+    return items;
+  });
+}
+
+export async function getCorrelationInsights(tenantId: number) {
+  return withTenantTransaction(tenantId, async (tx) => {
+    const [entRows, relRows, evRows] = await Promise.all([
+      tx.select().from(entities).where(eq(entities.tenantId, tenantId)),
+      tx.select().from(entityRelationships).where(eq(entityRelationships.tenantId, tenantId)),
+      tx.select().from(evidenceItems).where(eq(evidenceItems.tenantId, tenantId)),
+    ]);
+
+    const entityMap = new Map(entRows.map((e) => [e.id, e]));
+
+    // 1. Entities appearing across multiple cases
+    const entityCases = new Map<number, Set<number>>();
+    for (const r of relRows) {
+      if (!r.caseId) continue;
+      if (!entityCases.has(r.fromEntityId)) entityCases.set(r.fromEntityId, new Set());
+      if (!entityCases.has(r.toEntityId)) entityCases.set(r.toEntityId, new Set());
+      entityCases.get(r.fromEntityId)!.add(r.caseId);
+      entityCases.get(r.toEntityId)!.add(r.caseId);
+    }
+    const crossCaseEntities = Array.from(entityCases.entries())
+      .filter(([, cSet]) => cSet.size > 1)
+      .map(([entityId, cSet]) => ({
+        entityId,
+        name: entityMap.get(entityId)?.name || `#${entityId}`,
+        entityType: entityMap.get(entityId)?.entityType || 'unknown',
+        caseIds: Array.from(cSet),
+        explanation: `Entity appears in ${cSet.size} distinct investigation cases via documented relationships.`,
+      }));
+
+    // 2. Duplicate evidence checksums across cases
+    const byChecksum = new Map<string, typeof evRows>();
+    for (const ev of evRows) {
+      if (ev.status === 'purged') continue;
+      const list = byChecksum.get(ev.sha256Checksum) || [];
+      list.push(ev);
+      byChecksum.set(ev.sha256Checksum, list);
+    }
+    const duplicateEvidenceGroups = Array.from(byChecksum.entries())
+      .filter(([, list]) => list.length > 1)
+      .map(([checksum, list]) => ({
+        sha256Checksum: checksum,
+        count: list.length,
+        caseIds: Array.from(new Set(list.map((i) => i.caseId))),
+        titles: list.map((i) => i.title),
+        explanation: 'Identical SHA-256 byte checksum detected across multiple evidence records.',
+      }));
+
+    return {
+      crossCaseEntities,
+      duplicateEvidenceGroups,
+      totalEntities: entRows.length,
+      totalRelationships: relRows.length,
+      disclaimer:
+        'Correlations highlight shared records, checksums, and documented references; correlation is never proof of wrongdoing or causality.',
+    };
+  });
 }

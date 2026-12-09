@@ -1,8 +1,8 @@
 import { Request, Response, NextFunction } from 'express';
 import { DecodedIdToken } from 'firebase-admin/auth';
-import { and, desc, eq, gt, isNull } from 'drizzle-orm';
+import { and, desc, eq, gt, isNull, sql } from 'drizzle-orm';
 import { adminAuth } from '../lib/firebase-admin.ts';
-import { db } from '../db/index.ts';
+import { db, withTenantTransaction } from '../db/index.ts';
 import { tenantInvitations, tenantMemberships, tenants, users } from '../db/schema.ts';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -72,15 +72,18 @@ export function extractMfaState(decoded: DecodedIdToken): {
 }
 
 /**
- * Validates Firebase OIDC issuer and audience claims against the configured projectId.
+ * Validates mandatory Firebase OIDC issuer, audience, and expiration claims.
  */
 export function validateTokenClaims(decoded: DecodedIdToken, expectedProjectId: string = firebaseConfig.projectId): void {
   const expectedIss = `https://securetoken.google.com/${expectedProjectId}`;
-  if (decoded.aud && decoded.aud !== expectedProjectId) {
-    throw new Error('Token audience mismatch.');
+  if (!decoded.aud || decoded.aud !== expectedProjectId) {
+    throw new Error('Token audience missing or mismatch.');
   }
-  if (decoded.iss && decoded.iss !== expectedIss) {
-    throw new Error('Token issuer mismatch.');
+  if (!decoded.iss || decoded.iss !== expectedIss) {
+    throw new Error('Token issuer missing or mismatch.');
+  }
+  if (typeof decoded.exp === 'number' && decoded.exp * 1000 <= Date.now()) {
+    throw new Error('Token has expired.');
   }
 }
 
@@ -93,17 +96,20 @@ async function getOrCreateTenantAndUser(decoded: DecodedIdToken): Promise<DbUser
     const existing = await db.select().from(users).where(eq(users.uid, decoded.uid)).limit(1);
     if (existing.length > 0) {
       const current = existing[0];
-      // Verify active tenant membership exists
-      const [membership] = await db
-        .select()
-        .from(tenantMemberships)
-        .where(
-          and(
-            eq(tenantMemberships.userId, current.id),
-            eq(tenantMemberships.tenantId, current.tenantId)
+      // Verify active tenant membership inside RLS-scoped tenant transaction
+      const membership = await withTenantTransaction(current.tenantId, async (tx) => {
+        const rows = await tx
+          .select()
+          .from(tenantMemberships)
+          .where(
+            and(
+              eq(tenantMemberships.userId, current.id),
+              eq(tenantMemberships.tenantId, current.tenantId)
+            )
           )
-        )
-        .limit(1);
+          .limit(1);
+        return rows[0] || null;
+      });
 
       if (membership && membership.status !== 'active') {
         throw new Error('Tenant membership suspended.');
@@ -212,6 +218,9 @@ async function getOrCreateTenantAndUser(decoded: DecodedIdToken): Promise<DbUser
           set: { email, displayName, mfaState },
         })
         .returning();
+
+      // Bind transaction-local tenant context so fail-closed RLS allows inserting tenant_memberships
+      await tx.execute(sql`SELECT set_config('app.current_tenant_id', ${String(tenantId)}, true)`);
 
       await tx.insert(tenantMemberships).values({
         tenantId,
