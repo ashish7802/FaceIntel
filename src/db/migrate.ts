@@ -248,6 +248,39 @@ export const MIGRATIONS: MigrationStep[] = [
       `);
     },
   },
+  {
+    version: '006_live_findings_and_retention',
+    description: 'Create findings table with fail-closed FORCE ROW LEVEL SECURITY for source-backed claims',
+    up: async (client) => {
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS findings (
+          id SERIAL PRIMARY KEY,
+          tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+          case_id INTEGER REFERENCES cases(id),
+          entity_id INTEGER REFERENCES entities(id),
+          claim_text TEXT NOT NULL,
+          supporting_sources JSONB NOT NULL DEFAULT '[]'::jsonb,
+          contradicting_sources JSONB NOT NULL DEFAULT '[]'::jsonb,
+          source_classification TEXT NOT NULL,
+          publication_dates JSONB NOT NULL DEFAULT '[]'::jsonb,
+          retrieval_timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          verification_status TEXT NOT NULL,
+          confidence_explanation TEXT NOT NULL,
+          analyst_review_status TEXT NOT NULL DEFAULT 'pending_review',
+          created_by INTEGER REFERENCES users(id),
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS findings_tenant_case_idx ON findings(tenant_id, case_id);
+
+        ALTER TABLE findings ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE findings FORCE ROW LEVEL SECURITY;
+        DROP POLICY IF EXISTS tenant_isolation_policy ON findings;
+        CREATE POLICY tenant_isolation_policy ON findings
+          USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::integer)
+          WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::integer);
+      `);
+    },
+  },
 ];
 
 export async function runMigrations(

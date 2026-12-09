@@ -44,6 +44,7 @@ export interface ConnectorSyncOutput {
 
 const PERMITTED_DISCOVERY_HOSTS = [
   'commons.wikimedia.org',
+  'en.wikipedia.org',
   'images-api.nasa.gov',
   'api.openverse.org',
   'api.unsplash.com',
@@ -856,6 +857,86 @@ function fetchOrgArchive(): ConnectorSyncOutput {
   };
 }
 
+async function fetchWikipediaReference(
+  query: string,
+  limit: number,
+  cursor?: string
+): Promise<ConnectorSyncOutput> {
+  checkConnectorRateLimit('wikipedia_api', 60);
+  const safeQuery = (query || 'intelligence').trim().slice(0, 100);
+  const offset = parseCursorNumber(cursor, 'wp', 0);
+  const pageLimit = Math.min(limit, 10);
+  const urlStr = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+    safeQuery
+  )}&srlimit=${pageLimit}&sroffset=${offset}&format=json`;
+
+  const validated = validateSafeExternalUrl(urlStr, PERMITTED_DISCOVERY_HOSTS);
+  const response = await fetchWithRetry(validated.toString(), {
+    headers: {
+      'User-Agent': 'VigilanceCore-Intelligence/1.1 (Permitted-Public-Discovery-Client)',
+      Accept: 'application/json',
+    },
+  });
+
+  if (!response.ok) {
+    return {
+      configured: true,
+      itemsSeen: 0,
+      assets: [],
+      errorSummary: `Wikipedia API returned HTTP ${response.status}.`,
+      nextCursor: '',
+    };
+  }
+
+  const data = (await response.json()) as {
+    continue?: { sroffset?: number };
+    query?: { search?: Array<Record<string, unknown>> };
+  };
+  const results = data.query?.search || [];
+  const assets: DiscoveredRawAsset[] = results.map((r) => {
+    const title = String(r.title || 'Wikipedia Entry');
+    const pageUrl = `https://en.wikipedia.org/wiki/${encodeURIComponent(title.replace(/\s+/g, '_'))}`;
+    const modified = parseHonestDateTime(String(r.timestamp || ''));
+    return {
+      sourceKey: 'wikipedia_api',
+      sourceName: 'Wikipedia Public Reference API',
+      sourceUrl: pageUrl,
+      imageUrl: '',
+      title,
+      description: stripHtml(String(r.snippet || '')),
+      creator: 'Wikipedia Contributors',
+      license: 'CC BY-SA 4.0',
+      checksum: '',
+      checksumStatus: 'unavailable',
+      checksumFailureReason: 'Text reference entry (no raw HTML/document warehoused per retention policy).',
+      dhash: '',
+      mimeType: 'text/plain',
+      width: null,
+      height: null,
+      language: 'en',
+      country: null,
+      contentType: 'document',
+      capturedAt: null,
+      capturedHasTime: false,
+      publishedAt: null,
+      publishedHasTime: false,
+      modifiedAt: modified.iso,
+      modifiedHasTime: modified.hasTime,
+      timestampSource: 'wikipedia_api',
+      confidence: 'source_reported',
+    };
+  });
+
+  const nextOffset = data.continue?.sroffset;
+  return {
+    configured: true,
+    itemsSeen: results.length,
+    assets,
+    errorSummary: null,
+    nextCursor: typeof nextOffset === 'number' ? `wp:${nextOffset}` : '',
+  };
+}
+
 export async function runPermittedSourceConnector(
   sourceKey: string,
   query: string,
@@ -866,6 +947,8 @@ export async function runPermittedSourceConnector(
     switch (sourceKey) {
       case 'wikimedia_commons':
         return await fetchWikimediaCommons(query, limit, cursor);
+      case 'wikipedia_api':
+        return await fetchWikipediaReference(query, limit, cursor);
       case 'nasa_library':
         return await fetchNasaLibrary(query, limit, cursor);
       case 'openverse_api':

@@ -6,6 +6,7 @@ import {
   entities,
   entityRelationships,
   evidenceItems,
+  findings,
   imageAssets,
   imageTimestamps,
   investigationAlerts,
@@ -23,6 +24,10 @@ import {
   ALLOWED_RELATION_TYPES,
   isSafeFileRef,
 } from '../lib/validation.ts';
+import {
+  validateFindingInput,
+  type StructuredFindingInput,
+} from '../server/intelligence/investigation/findings-engine.ts';
 import type { DbUserContext, UserRole } from '../middleware/auth.ts';
 
 // ============================================================================
@@ -807,5 +812,82 @@ export async function getCorrelationInsights(tenantId: number) {
       disclaimer:
         'Correlations highlight shared records, checksums, and documented references; correlation is never proof of wrongdoing or causality.',
     };
+  });
+}
+
+// ============================================================================
+// Source-Backed Investigation Findings & Live Search Metadata
+// ============================================================================
+
+export async function listFindings(tenantId: number, caseId?: number) {
+  return withTenantTransaction(tenantId, async (tx) => {
+    const cond = caseId
+      ? and(eq(findings.tenantId, tenantId), eq(findings.caseId, caseId))
+      : eq(findings.tenantId, tenantId);
+    return tx.select().from(findings).where(cond).orderBy(desc(findings.createdAt)).limit(100);
+  });
+}
+
+export async function createFinding(user: DbUserContext, rawInput: StructuredFindingInput) {
+  const validated = validateFindingInput(rawInput);
+  return withTenantTransaction(user.tenantId, async (tx) => {
+    const [created] = await tx
+      .insert(findings)
+      .values({
+        tenantId: user.tenantId,
+        caseId: validated.caseId ?? null,
+        entityId: validated.entityId ?? null,
+        claimText: validated.claimText,
+        supportingSources: validated.supportingSources,
+        contradictingSources: validated.contradictingSources || [],
+        sourceClassification: validated.sourceClassification,
+        publicationDates: validated.publicationDates || [],
+        retrievalTimestamp: validated.retrievalTimestamp ? new Date(validated.retrievalTimestamp) : new Date(),
+        verificationStatus: validated.verificationStatus,
+        confidenceExplanation: validated.confidenceExplanation,
+        analystReviewStatus: 'pending_review',
+        createdBy: user.id,
+      })
+      .returning();
+
+    await appendAuditEvent(
+      {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'FINDING_RECORDED',
+        resourceType: 'finding',
+        resourceId: String(created.id),
+        metadata: {
+          caseId: created.caseId,
+          verificationStatus: created.verificationStatus,
+          supportingCount: validated.supportingSources.length,
+        },
+      },
+      tx
+    );
+
+    return created;
+  });
+}
+
+export async function recordLiveSearchMetadata(
+  user: DbUserContext,
+  params: { queryText: string; providerIds: string[]; resultCount: number }
+) {
+  return withTenantTransaction(user.tenantId, async (tx) => {
+    const [row] = await tx
+      .insert(searchHistory)
+      .values({
+        tenantId: user.tenantId,
+        userId: user.id,
+        queryText: params.queryText,
+        filters: { liveDiscovery: true, providers: params.providerIds },
+        resultCount: params.resultCount,
+        isSaved: false,
+      })
+      .returning();
+    return row;
   });
 }

@@ -528,3 +528,27 @@ export const tenantInvitations = pgTable(
   },
   (table) => [index('tenant_invitations_email_idx').on(table.email, table.tenantId)]
 );
+
+export const findings = pgTable(
+  'findings',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .references(() => tenants.id)
+      .notNull(),
+    caseId: integer('case_id').references(() => cases.id),
+    entityId: integer('entity_id').references(() => entities.id),
+    claimText: text('claim_text').notNull(),
+    supportingSources: jsonb('supporting_sources').$type<string[]>().notNull().default([]),
+    contradictingSources: jsonb('contradicting_sources').$type<string[]>().notNull().default([]),
+    sourceClassification: text('source_classification').notNull(),
+    publicationDates: jsonb('publication_dates').$type<string[]>().notNull().default([]),
+    retrievalTimestamp: timestamp('retrieval_timestamp', { withTimezone: true }).defaultNow().notNull(),
+    verificationStatus: text('verification_status').notNull(),
+    confidenceExplanation: text('confidence_explanation').notNull(),
+    analystReviewStatus: text('analyst_review_status').notNull().default('pending_review'),
+    createdBy: integer('created_by').references(() => users.id),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('findings_tenant_case_idx').on(table.tenantId, table.caseId)]
+);

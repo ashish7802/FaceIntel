@@ -1,13 +1,89 @@
 import React, { useState } from 'react';
-import { RefreshCw, ExternalLink, Info, AlertTriangle, CheckCircle2 } from 'lucide-react';
+import { RefreshCw, ExternalLink, Info, AlertTriangle, CheckCircle2, Globe, ShieldCheck } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { formatTimestampHonest } from '../lib/datetime';
+
+interface LiveSearchItemUI {
+  sourceKey: string;
+  sourceName: string;
+  sourceUrl: string;
+  canonicalUrl: string;
+  imageUrl: string;
+  title: string;
+  description: string;
+  creator: string;
+  license: string;
+  checksum: string;
+  checksumStatus: 'verified_bytes' | 'unavailable';
+  retrievedAt: string;
+  publishedAt: string | null;
+  sourceClassification: {
+    classification: string;
+    explanation: string;
+    isPrimary: boolean;
+    domain: string;
+  };
+}
+
+interface LiveSearchResponseUI {
+  executedAt: string;
+  durationMs: number;
+  totalSourcesQueried: number;
+  successfulProviders: number;
+  failedProviders: number;
+  providerReports: Array<{
+    providerId: string;
+    providerName: string;
+    status: string;
+    pagesFetched: number;
+    itemsReturned: number;
+    durationMs: number;
+    error: string | null;
+  }>;
+  items: LiveSearchItemUI[];
+  corroborationGroups: Array<{
+    groupKey: string;
+    normalizedTitle: string;
+    independentSourceCount: number;
+    hasConflict: boolean;
+    verificationStatus: string;
+    explanation: string;
+  }>;
+  coverageNotice: string;
+}
 
 export const ImageDiscoveryView: React.FC = () => {
   const { sources, jobs, assets, syncSourceAction, setActiveScreen } = useWorkspace();
   const [queryTerm, setQueryTerm] = useState('architecture conference');
   const [syncingId, setSyncingId] = useState<number | null>(null);
   const [statusMessage, setStatusMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [liveSearching, setLiveSearching] = useState(false);
+  const [liveResult, setLiveResult] = useState<LiveSearchResponseUI | null>(null);
+
+  const handleLiveMultiProviderSearch = async () => {
+    if (!queryTerm.trim()) return;
+    setLiveSearching(true);
+    setStatusMessage(null);
+    try {
+      const res = await fetch('/api/public/discovery/live-search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: queryTerm.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `Live search failed (${res.status})`);
+      }
+      setLiveResult(data as LiveSearchResponseUI);
+    } catch (err) {
+      setStatusMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Live multi-provider search failed.',
+      });
+    } finally {
+      setLiveSearching(false);
+    }
+  };
 
   const handleSync = async (sourceId: number, sourceName: string) => {
     setSyncingId(sourceId);
@@ -87,10 +163,99 @@ export const ImageDiscoveryView: React.FC = () => {
               className="w-full px-3.5 py-2 rounded-lg bg-[#070B14] border border-slate-700 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-500"
             />
           </div>
-          <div className="text-xs text-slate-400 font-mono tabular-nums pb-2 whitespace-nowrap">
-            Catalogue: {totalIndexed} unique assets · Duplicates prevented: {totalDupesCaught}
+          <div className="flex items-center gap-3 pb-0.5">
+            <button
+              type="button"
+              disabled={liveSearching || !queryTerm.trim()}
+              onClick={() => void handleLiveMultiProviderSearch()}
+              className="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-40 text-slate-950 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Globe className={`w-3.5 h-3.5 ${liveSearching ? 'animate-spin' : ''}`} />
+              <span>{liveSearching ? 'Scanning Live APIs...' : 'Run Live Multi-Provider Scan'}</span>
+            </button>
+            <div className="text-xs text-slate-400 font-mono tabular-nums whitespace-nowrap">
+              Catalogue: {totalIndexed} unique · Dupes prevented: {totalDupesCaught}
+            </div>
           </div>
         </div>
+
+        {liveResult && (
+          <div className="p-4 rounded-lg bg-[#070B14] border border-slate-800 space-y-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+              <div className="font-semibold text-slate-100 flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-sky-400" />
+                <span>
+                  Live Scan Complete · {liveResult.items.length} unique results in {liveResult.durationMs}ms
+                </span>
+              </div>
+              <div className="font-mono text-slate-400">
+                Queried: {liveResult.totalSourcesQueried} · Succeeded: {liveResult.successfulProviders} · Failed/Timeout: {liveResult.failedProviders}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              {liveResult.providerReports.map((pr) => (
+                <div
+                  key={pr.providerId}
+                  className="px-2.5 py-1.5 rounded bg-[#0E1525] border border-slate-800 font-mono text-[11px]"
+                  title={pr.error || undefined}
+                >
+                  <span className={pr.status === 'ok' ? 'text-emerald-400' : pr.status === 'unconfigured' ? 'text-slate-400' : 'text-amber-400'}>
+                    {pr.providerId}: {pr.status}
+                  </span>{' '}
+                  <span className="text-slate-500">({pr.itemsReturned} items, {pr.pagesFetched}p, {pr.durationMs}ms)</span>
+                </div>
+              ))}
+            </div>
+
+            {liveResult.corroborationGroups.length > 0 && (
+              <div className="space-y-1.5">
+                <p className="text-slate-400 font-medium">Corroboration &amp; Verification Summary:</p>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  {liveResult.corroborationGroups.slice(0, 4).map((grp) => (
+                    <div key={grp.groupKey} className="p-2.5 rounded bg-[#0E1525] border border-slate-800/80">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-slate-200 truncate">{grp.normalizedTitle}</span>
+                        <span className="font-mono text-[10px] text-sky-300 shrink-0">{grp.verificationStatus}</span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-0.5">{grp.explanation}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="divide-y divide-slate-800/70 max-h-80 overflow-y-auto">
+              {liveResult.items.map((item) => (
+                <div key={item.canonicalUrl} className="py-2.5 flex items-start justify-between gap-4">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <span className="font-medium text-slate-100 truncate">{item.title}</span>
+                      <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 shrink-0">
+                        {item.sourceClassification.classification}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 line-clamp-1">{item.description}</p>
+                    <p className="font-mono text-[10px] text-slate-500">
+                      {item.sourceName} · Retrieved {formatTimestampHonest(item.retrievedAt, true, 'Asia/Kolkata')} · Checksum: {item.checksumStatus}
+                    </p>
+                  </div>
+                  <a
+                    href={item.canonicalUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-sky-400 hover:underline flex items-center gap-1 shrink-0"
+                  >
+                    <span>Source</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+              ))}
+            </div>
+
+            <p className="text-[11px] text-slate-500">{liveResult.coverageNotice}</p>
+          </div>
+        )}
 
         {statusMessage && (
           <div

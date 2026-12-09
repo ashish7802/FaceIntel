@@ -46,6 +46,7 @@ import { deletePersonAndBiometrics, rotateTenantEncryptionKeys } from './src/db/
 import {
   createEntityRelationship,
   createEvidenceItem,
+  createFinding,
   createOrMergeEntity,
   executeUnifiedSearch,
   getCaseIntelligenceBundle,
@@ -53,15 +54,20 @@ import {
   listEntities,
   listEntityRelationships,
   listEvidenceItems,
+  listFindings,
   listInvestigationAlerts,
   listSearchHistory,
   listTenantUsers,
   listUnifiedTimeline,
   purgeEvidenceItem,
+  recordLiveSearchMetadata,
   resolveInvestigationAlert,
   saveSearchHistoryItem,
   updateTenantUserRole,
 } from './src/db/intelligence-repository.ts';
+import { executeLiveDiscoverySearch } from './src/server/intelligence/discovery/discovery-orchestrator.ts';
+import { SOURCE_REGISTRY, isProviderAvailable } from './src/server/intelligence/discovery/source-registry.ts';
+import { getProviderHealthSnapshot } from './src/server/intelligence/discovery/provider-health.ts';
 import { runPermittedSourceConnector } from './src/server/connectors.ts';
 
 const PORT = 3000;
@@ -191,6 +197,29 @@ async function startServer() {
         error: error instanceof Error ? error.message : String(error),
       });
       return res.status(500).json({ error: 'Discovery preview request failed.' });
+    }
+  });
+
+  app.post('/api/public/discovery/live-search', async (req, res) => {
+    try {
+      const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+      if (isPublicRateLimited(clientIp, 15)) {
+        return res.status(429).json({ error: 'Rate limit exceeded for live discovery search.' });
+      }
+      const query = String(req.body?.query || '').trim();
+      if (!query) {
+        return res.status(400).json({ error: 'Search query is required.' });
+      }
+      const providerIds = Array.isArray(req.body?.providerIds)
+        ? req.body.providerIds.map((x: unknown) => String(x))
+        : undefined;
+      const result = await executeLiveDiscoverySearch({ query, providerIds, budget: req.body?.budget });
+      return res.json(result);
+    } catch (error) {
+      logEvent('error', 'public_live_search_error', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return res.status(500).json({ error: 'Live discovery search failed.' });
     }
   });
 
@@ -865,6 +894,66 @@ async function startServer() {
       return res.status(500).json({ error: 'Failed to compute correlation insights.' });
     }
   });
+
+  // Live-Internet-First Discovery Search, Provider Registry & Findings
+  v1.get('/discovery/providers', async (_req: AuthRequest, res) => {
+    const providers = SOURCE_REGISTRY.map((p) => ({
+      ...p,
+      available: isProviderAvailable(p),
+      health: getProviderHealthSnapshot(p.providerId),
+    }));
+    return res.json(providers);
+  });
+
+  v1.post('/discovery/live-search', async (req: AuthRequest, res) => {
+    try {
+      const query = String(req.body?.query || '').trim();
+      if (!query) {
+        return res.status(400).json({ error: 'Search query is required for live internet discovery.' });
+      }
+      const providerIds = Array.isArray(req.body?.providerIds)
+        ? req.body.providerIds.map((x: unknown) => String(x))
+        : undefined;
+      const budget = req.body?.budget || {};
+
+      const liveResult = await executeLiveDiscoverySearch({ query, providerIds, budget });
+      await recordLiveSearchMetadata(req.dbUser!, {
+        queryText: query,
+        providerIds: liveResult.providerReports.map((r) => r.providerId),
+        resultCount: liveResult.items.length,
+      });
+
+      return res.json(liveResult);
+    } catch (error) {
+      return res.status(400).json({
+        error: error instanceof Error ? error.message : 'Live discovery search failed.',
+      });
+    }
+  });
+
+  v1.get('/findings', async (req: AuthRequest, res) => {
+    try {
+      const caseId = req.query.caseId ? Number(req.query.caseId) : undefined;
+      return res.json(await listFindings(req.dbUser!.tenantId, caseId));
+    } catch {
+      return res.status(500).json({ error: 'Failed to load findings.' });
+    }
+  });
+
+  v1.post(
+    '/findings',
+    requireRoles(['platform_owner', 'org_admin', 'operator', 'reviewer']),
+    async (req: AuthRequest, res) => {
+      try {
+        const created = await createFinding(req.dbUser!, req.body || {});
+        return res.status(201).json(created);
+      } catch (error) {
+        return res.status(400).json({
+          error: error instanceof Error ? error.message : 'Failed to save finding.',
+        });
+      }
+    }
+  );
 
   app.use('/api/v1', v1);
 
