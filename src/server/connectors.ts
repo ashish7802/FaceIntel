@@ -79,27 +79,40 @@ function checkConnectorRateLimit(sourceKey: string, maxPerMinute: number): void 
 async function fetchWithRetry(
   url: string,
   init: RequestInit,
-  retries = 2
+  retries = 2,
+  externalSignal?: AbortSignal
 ): Promise<Response> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    if (externalSignal?.aborted) {
+      throw new Error('Search deadline exceeded or cancelled.');
+    }
+    const timeoutSignal = AbortSignal.timeout(8000);
+    const combinedSignal = externalSignal
+      ? AbortSignal.any([timeoutSignal, externalSignal])
+      : timeoutSignal;
     try {
       const res = await fetch(url, {
         ...init,
         redirect: 'error',
-        signal: AbortSignal.timeout(9000),
+        signal: combinedSignal,
       });
       if (res.status === 429 || (res.status >= 500 && res.status < 600)) {
         if (attempt < retries) {
-          await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+          const jitter = Math.floor(Math.random() * 150);
+          await new Promise((r) => setTimeout(r, 300 * (attempt + 1) + jitter));
           continue;
         }
       }
       return res;
     } catch (err) {
       lastError = err;
+      if (externalSignal?.aborted) {
+        throw err;
+      }
       if (attempt < retries) {
-        await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+        const jitter = Math.floor(Math.random() * 150);
+        await new Promise((r) => setTimeout(r, 300 * (attempt + 1) + jitter));
       }
     }
   }
@@ -941,9 +954,19 @@ export async function runPermittedSourceConnector(
   sourceKey: string,
   query: string,
   limit: number = 10,
-  cursor?: string
+  cursor?: string,
+  signal?: AbortSignal
 ): Promise<ConnectorSyncOutput> {
   try {
+    if (signal?.aborted) {
+      return {
+        configured: true,
+        itemsSeen: 0,
+        assets: [],
+        errorSummary: 'Request cancelled by search deadline.',
+        nextCursor: '',
+      };
+    }
     switch (sourceKey) {
       case 'wikimedia_commons':
         return await fetchWikimediaCommons(query, limit, cursor);

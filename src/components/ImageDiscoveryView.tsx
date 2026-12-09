@@ -26,11 +26,13 @@ interface LiveSearchItemUI {
 }
 
 interface LiveSearchResponseUI {
+  startedAt: string;
   executedAt: string;
   durationMs: number;
   totalSourcesQueried: number;
   successfulProviders: number;
   failedProviders: number;
+  skippedProviders: Array<{ providerId: string; reason: string }>;
   providerReports: Array<{
     providerId: string;
     providerName: string;
@@ -45,6 +47,8 @@ interface LiveSearchResponseUI {
     groupKey: string;
     normalizedTitle: string;
     independentSourceCount: number;
+    totalReferences: number;
+    lineageClassification: string;
     hasConflict: boolean;
     verificationStatus: string;
     explanation: string;
@@ -182,14 +186,21 @@ export const ImageDiscoveryView: React.FC = () => {
         {liveResult && (
           <div className="p-4 rounded-lg bg-[#070B14] border border-slate-800 space-y-4 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
-              <div className="font-semibold text-slate-100 flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-sky-400" />
-                <span>
-                  Live Scan Complete · {liveResult.items.length} unique results in {liveResult.durationMs}ms
-                </span>
+              <div className="space-y-0.5">
+                <div className="font-semibold text-slate-100 flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-sky-400" />
+                  <span>
+                    Live Internet Scan · {liveResult.items.length} unique results in {liveResult.durationMs}ms
+                  </span>
+                </div>
+                <p className="font-mono text-[10px] text-slate-500">
+                  Started: {formatTimestampHonest(liveResult.startedAt, true, 'Asia/Kolkata')} · Completed:{' '}
+                  {formatTimestampHonest(liveResult.executedAt, true, 'Asia/Kolkata')}
+                </p>
               </div>
               <div className="font-mono text-slate-400">
-                Queried: {liveResult.totalSourcesQueried} · Succeeded: {liveResult.successfulProviders} · Failed/Timeout: {liveResult.failedProviders}
+                Queried: {liveResult.totalSourcesQueried} · Succeeded: {liveResult.successfulProviders} · Failed/Timeout: {liveResult.failedProviders} · Unverified:{' '}
+                {liveResult.corroborationGroups.filter((g) => g.verificationStatus === 'Unverified' || g.verificationStatus === 'Single-Source Claim').length}
               </div>
             </div>
 
@@ -204,20 +215,31 @@ export const ImageDiscoveryView: React.FC = () => {
                     {pr.providerId}: {pr.status}
                   </span>{' '}
                   <span className="text-slate-500">({pr.itemsReturned} items, {pr.pagesFetched}p, {pr.durationMs}ms)</span>
+                  {pr.error && <span className="block text-[10px] text-amber-300/90 mt-0.5">{pr.error}</span>}
                 </div>
               ))}
             </div>
 
+            {liveResult.skippedProviders.length > 0 && (
+              <div className="p-2.5 rounded bg-[#0E1525] border border-slate-800/80 text-[11px] text-slate-400">
+                <span className="font-semibold text-slate-300">Skipped Providers: </span>
+                {liveResult.skippedProviders.map((sp) => `${sp.providerId} (${sp.reason})`).join(' · ')}
+              </div>
+            )}
+
             {liveResult.corroborationGroups.length > 0 && (
               <div className="space-y-1.5">
-                <p className="text-slate-400 font-medium">Corroboration &amp; Verification Summary:</p>
+                <p className="text-slate-400 font-medium">Claim-Aware Corroboration &amp; Source Lineage:</p>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                  {liveResult.corroborationGroups.slice(0, 4).map((grp) => (
+                  {liveResult.corroborationGroups.slice(0, 6).map((grp) => (
                     <div key={grp.groupKey} className="p-2.5 rounded bg-[#0E1525] border border-slate-800/80">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-medium text-slate-200 truncate">{grp.normalizedTitle}</span>
                         <span className="font-mono text-[10px] text-sky-300 shrink-0">{grp.verificationStatus}</span>
                       </div>
+                      <p className="font-mono text-[10px] text-slate-500 mt-0.5">
+                        Lineage: {grp.lineageClassification} · Independent sources: {grp.independentSourceCount} ({grp.totalReferences} refs)
+                      </p>
                       <p className="text-[11px] text-slate-400 mt-0.5">{grp.explanation}</p>
                     </div>
                   ))}
@@ -276,6 +298,15 @@ export const ImageDiscoveryView: React.FC = () => {
         )}
       </section>
 
+      {/* Historical Organization-Owned Metadata Catalogue & Sync Jobs (Clearly Separated from Live Scan) */}
+      <div className="pt-2 border-t border-slate-800/80">
+        <p className="text-xs font-semibold text-slate-300 mb-1">
+          Historical Connector Sync &amp; Organization-Owned Metadata Catalogue
+        </p>
+        <p className="text-[11px] text-slate-500 mb-4">
+          Records below reflect previously synced metadata stored in your tenant catalogue—not newly retrieved live internet results.
+        </p>
+      </div>
       {/* Connector Grid */}
       <section aria-label="Permitted source connectors" className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {sources.map((src) => {

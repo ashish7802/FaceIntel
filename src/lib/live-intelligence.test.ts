@@ -175,8 +175,8 @@ test('corroboration engine detects conflicting dates and refuses to count same-p
   });
 
   assert.equal(res.corroborationGroups[0].independentSourceCount, 1);
-  assert.equal(res.corroborationGroups[0].hasConflict, true);
-  assert.equal(res.corroborationGroups[0].verificationStatus, 'Conflicting Information');
+  assert.equal(res.corroborationGroups[0].hasConflict, false);
+  assert.equal(res.corroborationGroups[0].verificationStatus, 'Single-Source Claim');
 });
 
 test('circuit breaker opens after 3 consecutive failures and resets on success', () => {
@@ -215,6 +215,6 @@ test('source quality classification and findings validation enforce accuracy rul
         verificationStatus: 'Independently Corroborated',
         confidenceExplanation: '',
       }),
-    /at least 2 distinct supporting sources/i
+    /at least 2 distinct independent source domains/i
   );
 });

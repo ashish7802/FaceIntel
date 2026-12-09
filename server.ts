@@ -201,24 +201,39 @@ async function startServer() {
   });
 
   app.post('/api/public/discovery/live-search', async (req, res) => {
+    const reqAbort = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) reqAbort.abort(new Error('Client closed connection.'));
+    });
     try {
       const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-      if (isPublicRateLimited(clientIp, 15)) {
-        return res.status(429).json({ error: 'Rate limit exceeded for live discovery search.' });
+      if (isPublicRateLimited(`live:${clientIp}`, 10)) {
+        res.setHeader('Retry-After', '60');
+        return res.status(429).json({
+          error: 'Rate limit exceeded for public live discovery preview (max 10 requests/min). Sign in for full workspace quotas.',
+        });
       }
       const query = String(req.body?.query || '').trim();
-      if (!query) {
-        return res.status(400).json({ error: 'Search query is required.' });
+      if (!query || query.length > 120) {
+        return res.status(400).json({ error: 'Search query must be 1-120 characters.' });
       }
       const providerIds = Array.isArray(req.body?.providerIds)
         ? req.body.providerIds.map((x: unknown) => String(x))
         : undefined;
-      const result = await executeLiveDiscoverySearch({ query, providerIds, budget: req.body?.budget });
+      const result = await executeLiveDiscoverySearch({
+        query,
+        providerIds,
+        budget: req.body?.budget,
+        isPublicPreview: true,
+        externalSignal: reqAbort.signal,
+      });
       return res.json(result);
     } catch (error) {
-      logEvent('error', 'public_live_search_error', {
-        error: error instanceof Error ? error.message : String(error),
-      });
+      const msg = error instanceof Error ? error.message : 'Live discovery search failed.';
+      if (/invalid|unknown provider|restricted/i.test(msg)) {
+        return res.status(400).json({ error: msg });
+      }
+      logEvent('error', 'public_live_search_error', { error: msg });
       return res.status(500).json({ error: 'Live discovery search failed.' });
     }
   });
@@ -906,17 +921,27 @@ async function startServer() {
   });
 
   v1.post('/discovery/live-search', async (req: AuthRequest, res) => {
+    const reqAbort = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) reqAbort.abort(new Error('Client closed connection.'));
+    });
     try {
       const query = String(req.body?.query || '').trim();
-      if (!query) {
-        return res.status(400).json({ error: 'Search query is required for live internet discovery.' });
+      if (!query || query.length > 120) {
+        return res.status(400).json({ error: 'Search query (1-120 chars) is required for live internet discovery.' });
       }
       const providerIds = Array.isArray(req.body?.providerIds)
         ? req.body.providerIds.map((x: unknown) => String(x))
         : undefined;
       const budget = req.body?.budget || {};
 
-      const liveResult = await executeLiveDiscoverySearch({ query, providerIds, budget });
+      const liveResult = await executeLiveDiscoverySearch({
+        query,
+        providerIds,
+        budget,
+        isPublicPreview: false,
+        externalSignal: reqAbort.signal,
+      });
       await recordLiveSearchMetadata(req.dbUser!, {
         queryText: query,
         providerIds: liveResult.providerReports.map((r) => r.providerId),
