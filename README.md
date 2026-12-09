@@ -1,6 +1,8 @@
 <p align="center">
-  <img src="public/logo.svg" alt="FaceIntel — Vigilance Core Intelligence Platform" width="640" />
+  <img src="public/logo.jpg" alt="FaceIntel Logo" width="180" />
 </p>
+
+<h1 align="center">FaceIntel — Vigilance Core</h1>
 
 <p align="center">
   <strong>Consent-Based Biometric Verification, Permitted Public Image Discovery &amp; Intelligence Investigation Platform</strong>
